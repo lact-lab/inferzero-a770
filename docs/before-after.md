@@ -80,6 +80,21 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-10, `--split layer --mtp`: MTP speculative decoding over layer-split stages** (`zero/mgpu/engine_pp.h`,
+  `zero/engine_drafters.h`, `zero/engine_alloc.h`, `zero/engine_flashnext.h`, `zero/engine_slots.h`, `zero/runz.cpp`,
+  `tools/server_load.h`; no kernel changes):
+  - 2 × Arc A770 16 GB (Windows 11, driver `32.0.101.9175`, PCIe 4.0 x16 + 3.0 x4), `--gpus 2 --split layer`, 0 spills:
+    - Accuracy: `Tiel-Coder-35B-A3B-MTP-UD-Q4_K_S` plain vs `--mtp` (`gemm_golden_prompt.txt`, `--n 64`, 68 drafts / 29
+      accepted): 64 rows bit-identical (`diffs=0`, SHA256 `9E3A4F47...`). `Qwen4-35B-A3B-UD-IQ4_XS` single-GPU `--mtp`
+      vs `ARC_TP_SIM=1 --gpus 2 --split layer --mtp` (`--n 32`, 26 drafts / 16 accepted): bit-identical (SHA256
+      `73879333...`). `Qwen4` 3,584-token QSA active range (`qwen-prose-3584.ids.txt`, `--n 32`): greedy 32/32
+      identical. All 256-token A/B/B/A runs: greedy 256/256 identical.
+    - Speed (A/B/B/A on a C++20 code prompt, `--n 256`): `Tiel-Coder-35B-A3B-MTP` plain `70.67 / 70.89` vs `--mtp`
+      `66.93 / 67.31` (3.20 tok/pass, 67.2 % accepted), with `ARC_MTP_VOCAB=32768` `69.40 / 69.50` (spot `73.49`,
+      drafting `645 -> 385-392 ms`), `serverz --gpus 2 --split layer --mtp` live chat `72.68 tok/s` (33/46 accepted).
+      `Qwen4-35B-A3B` Precise `49.00 / 52.40 -> 36.94 / 38.18` (2.37 tok/pass), Fast `57.50 / 59.12 -> 47.77 / 43.74`
+      (`50.01` with `ARC_MTP_VOCAB=32768`). On 35B-A3B MoE models, `T=4..5` verification activates ~2x experts per pass
+      (as on one GPU); dense models keep ~1x weights per pass.
 - **2026-12-10, JSON output and tool calls with `top_k` 0: the drawn token checked first, and bounded strings' plain
   tokens without a parse (#145)** (`tools/sampler.h` sample_first, `tools/json_constraint.h` free_room_after,
   `tools/server_chat.h`; `ARC_JSON_FIRST=0` the old order, `ARC_JSON_FREE=0` every candidate parsed):

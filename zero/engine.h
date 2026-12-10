@@ -714,7 +714,10 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     // (measured on inferzero, server answers at temperature 0, 2026-10-16: 35B 1 -> 3 drafts 23.9 -> 26.1 tok/s,
     //  4B 2 -> 3 22.9 -> 24.8; 9B 2 and 3 alike (15.8 / 15.6); 27B 3 = 5 = 7; Gemma's drafter unchanged at 2)
     if (!opt.dflash.empty()) opt.mtp = true;
-    if (!opt.mtp_block && opt.dflash.empty()) {  // (no drafter to draft instead)
+    // (a layer split's earlier stages come with mtp_block = false and no drafter (stage_options, T030): they load no
+    //  block either way — the load is pp_last-gated — so there is nothing to repair there, and the line below would
+    //  say itself on every stage)
+    if (!opt.mtp_block && opt.dflash.empty() && pp_last()) {  // (no drafter to draft instead)
       if (opt.mtp) zlog::eprintf("inferzero: --draft dflash without a DFlash2 drafter: the MTP block drafts\n");
       opt.mtp_block = true;
     }

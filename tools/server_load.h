@@ -136,19 +136,23 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   //  (--ctx auto) and the engine's count the same figure in this load. #127)
   Engine::note_ram_available();
   const ServeOpts so_given = so;  // (failsafe: a split that cannot load loads on one GPU with these)
-  if (so.gpus > 1) {  // (tensor split: copy drafting is mirrored; MTP / DFlash2 remain off)
+  // (a layer split keeps MTP since 2026-12-10, T030: its last stage drafts, every stage verifies and rolls its own
+  //  state back. The tensor split keeps copy drafting only)
+  if (so.gpus > 1) {
     // (said, not dropped silently: --mmproj was accepted with --gpus 2 and /props said vision: false with no line
     //  why; catduckgnaf, issue #59)
     if (!so.mmproj.empty() && so.mmproj != "-")
       LOG_WRN("--gpus %d: images are not read with a split model yet; %s is not loaded (text only)\n", so.gpus,
               so.mmproj.c_str());
-    if (so.eo.mtp || !so.eo.dflash.empty())
-      LOG_INF("--gpus %d: drafting (MTP / DFlash2) is off for a split model for now\n", so.gpus);
+    if (so.eo.mtp && !so.split_layer)
+      LOG_INF("--gpus %d: MTP is off for a tensor split for now; a layer split (--split layer) keeps it\n", so.gpus);
+    if (!so.eo.dflash.empty())
+      LOG_INF("--gpus %d: DFlash2 is off for a split model for now\n", so.gpus);
     if (so.eo.copy_draft || (getenv("ARC_COPY_DRAFT") && atoi(getenv("ARC_COPY_DRAFT")) != 0))
       LOG_INF("--gpus %d: copy drafting on; verification and rollback run on every shard\n", so.gpus);
     if (!so.split_layer && !so.shares.empty())
       LOG_WRN("--tensor-split is for --split layer (each GPU's share of the layers); the tensor split ignores it\n");
-    so.eo.mtp = false;
+    if (!so.split_layer) so.eo.mtp = false;
     so.eo.dflash.clear();
     so.dflash_auto = false;
     so.mmproj = "-";

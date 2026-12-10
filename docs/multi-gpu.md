@@ -269,10 +269,13 @@ The limits:
 - N at most half the k-heads, at most the kv-heads, at most the FFN width / 256;
 - 2 to 4 GPUs for the 27B and 4B.
 
-MTP / DFlash2 drafting and the NPU are off in a split model. Copy drafting (`serverz --mtp --copy-draft`) works on
-the tensor split since 2026-12-10 (#140 by catduckgnaf): the drafts come from the context, so no drafter runs, and
-the split only verifies them. Three Pro B50s, a fresh server per run, A B B A: the 27B's code edit 29.5 -> 33.8
-tok/s (+14.5 %), Ornith 35B-A3B and the summaries unchanged, the text the same with and without it. Slots (batched decoding) work since 2026-11-02 (see
+MTP drafting is on in a layer split since 2026-12-10 (T030): the last stage drafts with its MTP block, every
+stage verifies the drafts in one pass and rolls its own recurrent state back on rejected drafts (the same text as
+plain, the drafts are only proposals). DFlash2 and the NPU are off in a split model. Copy drafting
+(`serverz --mtp --copy-draft`) works on the tensor split since 2026-12-10 (#140 by catduckgnaf): the drafts come from
+the context, so no drafter runs, and the split only verifies them. Three Pro B50s, a fresh server per run, A B B A:
+the 27B's code edit 29.5 -> 33.8 tok/s (+14.5 %), Ornith 35B-A3B and the summaries unchanged, the text the same with
+and without it. Slots (batched decoding) work since 2026-11-02 (see
 below).
 
 ### The sums in pieces (`ARC_TP_PIPE`, 2026-11-12, on by default since the same evening; `=0` off)
