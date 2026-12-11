@@ -2203,8 +2203,9 @@ struct ClRt {
     return ord;
   }
   // The GPUs the program will split a model over (--gpus N), set by runz and the server from their arguments before
-  // the first engine starts: above 1, ze_start orders those GPUs by their host links (link_order). 1: one GPU, the
-  // driver's first, as before (which card runs a single-GPU model stays the user's choice, ZE_AFFINITY_MASK)
+  // the first engine starts. Above 1, ze_start orders those first N GPUs by their host links (link_order); at 1
+  // (single-GPU), link_order still orders all alike discrete GPUs so the best-linked card is chosen as GPU 0 unless
+  // ARC_GPU_ORDER or ZE_AFFINITY_MASK overrides it.
   static int& split_gpus() {
     static int n = 1;
     return n;
@@ -2221,16 +2222,17 @@ struct ClRt {
   static void enable_sysman() {
     if (use_sysman() && !getenv("ZES_ENABLE_SYSMAN")) plat::set_env("ZES_ENABLE_SYSMAN", "1");
   }
-  // A split's GPU order from the GPUs' host links (issue #113; the ranking and its cache: src/gpu_order.h). Only the
-  // first n GPUs of the driver's list (the ones the split takes, or those ZE_AFFINITY_MASK leaves) are ordered, never
-  // others chosen: GPU 0 becomes the best-linked of them, a link within 15 % of the best a tie in the driver's order.
-  // Only for alike discrete cards (one device ID, none integrated): on unlike cards GPU 0's kind decides the kernels,
-  // so the driver's order stays. Kept in gpu_order.txt in the data folder, keyed by the driver's version and the GPUs'
-  // PCI addresses and device IDs: a later start reads it, a new driver or other GPUs time again. Each GPU's copies to
-  // and from host memory are timed alone (16 MiB, the best of 3), in a context of their own made and freed here, before
-  // GPU 0 is chosen (the engine's "links:" line comes after the model is loaded). Any failure: the driver's order
+  // A split's (or single-GPU run's) GPU order from the GPUs' host links (issue #113; the ranking and its cache:
+  // src/gpu_order.h). For --gpus N > 1, the first N GPUs of the driver's list are ordered; for single-GPU runs, all
+  // GPUs the driver (or ZE_AFFINITY_MASK) exposes are ordered. GPU 0 becomes the best-linked of them, a link within
+  // 15 % of the best a tie in the driver's order. Only for alike discrete cards (one device ID, none integrated): on
+  // unlike cards GPU 0's kind decides the kernels, so the driver's order stays. Kept in gpu_order.txt in the data
+  // folder, keyed by the driver's version and the GPUs' PCI addresses and device IDs: a later start reads it, a new
+  // driver or other GPUs time again. Each GPU's copies to and from host memory are timed alone (16 MiB, the best of 3),
+  // in a context of their own made and freed here, before GPU 0 is chosen (the engine's "links:" line comes after the
+  // model is loaded). Any failure: the driver's order
   static void link_order(ze_driver_handle_t drv, const std::vector<ze_device_handle_t>& all) {
-    const size_t n = std::min(all.size(), (size_t)std::max(1, split_gpus()));
+    const size_t n = split_gpus() > 1 ? std::min(all.size(), (size_t)split_gpus()) : all.size();
     if (n < 2 || !gpu_order().empty() || !gpufail::pending_probe.empty()) return;
     std::vector<gpuorder::Gpu> g(n);
     uint32_t id0 = 0;

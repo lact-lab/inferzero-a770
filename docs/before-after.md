@@ -569,6 +569,16 @@ That property is what every speed change is held to:
     128 even with today's forms, and GR_GU=4 more: there the kernels run at 256 as before; this default is the
     B-series' only.)
 
+- **2026-12-10, single-GPU runs pick the best-linked alike discrete card (`gpu_order.txt`)** (`zero/clrt.h`
+  `ClRt::link_order`):
+  - Before: when `--gpus` is 1, `link_order` stopped at 1 GPU, leaving the driver's GPU 0 even on hosts where
+    GPU 0 sits on a slower chipset PCIe slot.
+  - After: for single-GPU runs without `ARC_GPU_ORDER` or `ZE_AFFINITY_MASK`, `link_order` orders all alike discrete
+    GPUs by host-link bandwidth, picking the fastest-linked card as GPU 0.
+  - Measured on Windows 11, 2x Intel Arc A770 16 GB (GPU 0 PCIe 3.0 x4 ~1.82 GB/s, GPU 1 PCIe 4.0 x16 ~16.11 GB/s,
+    driver 32.0.101.9175), `Qwen3.5-9B-UD-Q4_K_XL`: load 5.6 -> 3.0 s (`5613 -> 3049 ms`), `tg8` 48.8 -> 51.6 tok/s
+    (`48.84 -> 51.59`); logits bit-identical (`SHA256 18A29644F061F6A72AE89080804201FD744DDF5C3844D89A74B74F8C187BDFCA`).
+
 - **2026-12-10, the server's warm-up builds the forms a long prompt and a batched step use (#151)** (`zero/engine.h`
   warm_up_once: with `--slots` > 1 the batched step over 2 .. slots slots; on every start a 64-row chunk (the 9-319 row
   forms of a long prompt's last chunk); after an update, on QSA models, a prompt past the trained 2,048 keys and 1-8

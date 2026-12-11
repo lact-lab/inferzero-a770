@@ -191,6 +191,12 @@
   the same forms, not measured there yet; other models and GPUs are unchanged. `ARC_MOE_GR_GU`, `ARC_MOE_RL_GU` and
   `ARC_MOE_RL_DN` still set them.
 
+- **Single-GPU runs on multi-GPU hosts pick the best-linked alike discrete card (`gpu_order.txt`).** When
+  `ARC_GPU_ORDER` and `ZE_AFFINITY_MASK` are unset and `--gpus` is 1, `ClRt::link_order()` now orders all alike
+  discrete GPUs by host-link bandwidth instead of stopping at 1, so a single-GPU run does not land on a slower
+  chipset slot (e.g. PCIe 3.0 x4 instead of PCIe 4.0 x16). On 2x Arc A770 with `Qwen3.5-9B-UD-Q4_K_XL`: load
+  5.6 -> 3.0 s, `tg8` 48.8 -> 51.6 tok/s, bit-identical. `ARC_GPU_ORDER` and `ZE_AFFINITY_MASK` still override it.
+
 - **Removed: AutoRound support (`setup -Models flash-ar4`).** Flash Next with Intel's AutoRound INT4 experts, imported
   into a package, is gone: less code to keep (the importers, the AR4_128 expert type and its kernels, the setup and
   launcher entries). Use a GGUF of Flash Next instead (`setup -Models flash`). A package imported before is listed as
