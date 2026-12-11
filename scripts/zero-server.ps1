@@ -555,9 +555,10 @@ Options for start / restart:
   -NoMtp                         no speculative decoding
   -Gpus <N>                      split the model over N GPUs (2-64, 1 = one GPU; Qwen3.5 / 3.6 / 3.8 dense, 35B-A3B,
                                  Flash Next, DeepSeek-V4.1): each GPU holds 1 / N of the weights and the KV, the
-                                 context is sized for that share (docs/multi-gpu.md). Gemma 4 runs on one GPU. A
-                                 split has no MTP / DFlash2 drafting, images or saved conversations yet. Kept on a
-                                 restart and a model switch, like -Slots
+                                 context is sized for that share (docs/multi-gpu.md). Gemma 4 runs on one GPU. The
+                                 tensor split has no MTP; -SplitLayer keeps it (the last stage drafts, every stage
+                                 verifies). No DFlash2 drafting, images or saved conversations on a split yet. Kept
+                                 on a restart and a model switch, like -Slots
   -SplitLayer                    with -Gpus: each GPU a range of the layers (serverz --split layer), for a model one
                                  card cannot hold (Qwen dense and the 35B-A3B; not Flash Next, Gemma or DeepSeek)
   -TensorSplit <a,b,..>          with -SplitLayer: each GPU's share of the layers (GPU 0's first; default equal)

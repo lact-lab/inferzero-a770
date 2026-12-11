@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-11 (unreleased)
+
+- **`--split layer --mtp` now drafts with the model's MTP block over several GPUs (`runz` and `serverz`).** The last
+  stage (GPU 0) loads and runs the MTP block locally, every stage verifies the candidate tokens in one pass, and every
+  stage rolls back its own DeltaNet, PLE and QSA state on rejected drafts (including non-PLE stages' QSA tails on
+  Qwen4 / Flash Next). Checked on 2 × Arc A770: bit-identical to plain layer split on Qwen3.5 MoE (64 rows / 15.89M
+  logits, 0 diffs) and bit-identical to single-GPU `--mtp` under `ARC_TP_SIM=1` on Qwen4 (32 rows), greedy-identical
+  at 3,584 tokens (QSA active range) and across 256-token runs, 0 spills; `serverz --gpus 2 --split layer --mtp`
+  serves with MTP (72.68 tok/s, 33/46 accepted on Tiel-Coder 35B-A3B-MTP). DFlash2 stays off on split models.
+
 ## 2026-12-11: released as 2026.12.11.02
 
 - **Arc A770 / A750: Qwen4 and Flash Next generate ~2.5 % faster in the precise mode.** The attention for one token

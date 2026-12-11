@@ -12,8 +12,9 @@
 // What it is for: a model that a card cannot hold alone without paging, cards of different kinds, and links too slow
 // for the tensor split's sums per layer. What it is not: faster for one request than one card that holds the model,
 // since a token visits every stage in turn (the tensor split is the fast form on well-linked matching cards).
-// Not yet (QUEUE): MTP over the stages, saved prompts and sessions in the server, the prompts pipelined over the
-// stages (L3), two requests in flight (L4).
+// MTP over the stages since 2026-12-10 (T030): the last stage drafts alone, every stage runs the one verification
+// pass and rolls its own state back on rejected drafts. Not yet (QUEUE): saved prompts and sessions in the server,
+// the prompts pipelined over the stages (L3), two requests in flight (L4).
 #pragma once
 #include <memory>
 #include <string>
@@ -76,15 +77,21 @@ class PpEngine {
     so.pp_begin = c[r];
     so.pp_end = c[r + 1];
     so.pp_size = (int)c.size() - 1;
-    // (no stage drafts, the last neither: before 2026-11-27 the last kept opt.mtp, so runz --split layer --mtp loaded
-    //  the MTP block there while the line below said plain decoding; serverz cleared it first)
-    so.mtp = false;
+    // (every stage keeps so.mtp, T030 2026-12-10: its recurrent layers hold what a rejected draft rolls back — the
+    //  S_next / conv_pre / xin / qkvin / abin copies engine_load.h makes — and a verification pass runs on all of
+    //  them. The MTP block, an external head (--mtp-model) and the reduced draft head load on the last stage only,
+    //  which drafts alone; before, so.mtp = false made every stage decode plainly, #92)
+    if (r + 1 < (int)c.size() - 1) {
+      so.mtp_block = false;
+      so.mtp_model.clear();
+      so.mtp_vocab = 0;
+    }
     so.dflash.clear();
-    // (said once: the stages do not drive MTP or a drafter yet, so a layer split decodes plainly; #92)
-    if (o.mtp || !o.dflash.empty()) {
+    if (!o.dflash.empty()) {
       static std::once_flag said;
       std::call_once(said, [] {
-        zlog::eprintf("inferzero: MTP / drafting is not used on a split model yet (--gpus 2 or more): plain decoding\n");
+        zlog::eprintf("inferzero: DFlash2 is not used on a split model yet: the MTP block (a layer split) or plain "
+                      "decoding\n");
       });
     }
     so.npu = 0;
@@ -212,6 +219,11 @@ class PpEngine {
   // the tokens through every stage; the last stage's logits (as Engine::forward). runz's path; the server's goes
   // through the mirror
   const std::vector<float>& forward(const int* tokens, int n) {
+    // (the last stage's mirror, when serve() gave it one: this loop runs every stage itself, so the last stage's
+    //  call must not run the earlier ones a second time; runz drives el.forward, whose mirror is the point)
+    PpEngine* const front = stages_.back()->pp_front_;
+    stages_.back()->pp_front_ = nullptr;
+    struct FrontBack { Engine& e; PpEngine* f; ~FrontBack() { e.pp_front_ = f; } } front_back{*stages_.back(), front};
     zrt::Dev* const saved = zrt::cur;
     struct Back { zrt::Dev* s; ~Back() { zrt::cur = s; } } back{saved};
     const int S = stages();
@@ -234,6 +246,10 @@ class PpEngine {
     return none;
   }
   void reset() {
+    // (as forward above: with the last stage driven through the mirror, this loop must not be mirrored a second time)
+    PpEngine* const front = stages_.back()->pp_front_;
+    stages_.back()->pp_front_ = nullptr;
+    struct FrontBack { Engine& e; PpEngine* f; ~FrontBack() { e.pp_front_ = f; } } front_back{*stages_.back(), front};
     zrt::Dev* const saved = zrt::cur;
     for (int r = 0; r < stages(); ++r) {
       zrt::cur = zrt::devs[gpu_of(r, stages())];

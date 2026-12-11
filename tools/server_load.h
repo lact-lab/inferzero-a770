@@ -136,7 +136,7 @@ static std::unique_ptr<Loaded> load_model(const std::string& model, const std::s
   //  (--ctx auto) and the engine's count the same figure in this load. #127)
   Engine::note_ram_available();
   const ServeOpts so_given = so;  // (failsafe: a split that cannot load loads on one GPU with these)
-  if (so.gpus > 1) {  // (tensor split: MTP and copy drafting run across shards; DFlash2 remains off)
+  if (so.gpus > 1) {  // (tensor split and layer split both keep MTP and copy drafting; DFlash2 remains off)
     // (said, not dropped silently: --mmproj was accepted with --gpus 2 and /props said vision: false with no line
     //  why; catduckgnaf, issue #59)
     if (!so.mmproj.empty() && so.mmproj != "-")

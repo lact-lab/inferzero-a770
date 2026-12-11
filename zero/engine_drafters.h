@@ -890,7 +890,11 @@
   // hist: the tokens before `tok` (positions 0 .. pos - 1, the accepted drafts included). With opt.copy_draft, when the
   // last tokens up to `tok` appeared earlier in it, the tokens that followed there are the drafts (copy drafting, R1)
   std::vector<int> mtp_draft(int tok, int max_drafts, const std::vector<int>* hist = nullptr) {
-    TP_MIRROR(mtp_draft(tok, max_drafts, hist), TpMirror::kNone, 0);
+    // (copy drafting on a tensor split mirrors on every shard (PR #140); a layer split does not (T030): its last
+    //  stage drafts alone, the earlier ones hold no MTP block or drafter buffer to run — they see the drafts in
+    //  verify(), which does mirror)
+    TpMirror tp_mirror_(tp_front_ != nullptr, this, [&](Engine& tp_e_) { tp_e_.mtp_draft(tok, max_drafts, hist); },
+                        TpMirror::kNone, 0);
     copy_used_ = false;
     if (dsp_) return dsp_draft(tok, max_drafts);  // (Inkling 2's DSpark drafter, zero/engine_dspark.h)
     if (hist && copy_on()) {
@@ -977,6 +981,8 @@
   // Main-model pass over [tok, drafts...] at positions pos, pos+1, ... Returns the logits of every row (row i
   // predicts the token after row i's token). The DeltaNet states after each draft-free prefix are kept so that
   // verify_done() can drop rejected drafts.
+  // (a layer split, T030: the mirrored call runs this on every stage — the rows of the stage before as forward
+  //  takes them, this stage's rows saved for the next one; the last stage alone reads the head's rows)
   const std::vector<float>& verify(int tok, const std::vector<int>& drafts) {
     TP_MIRROR(verify(tok, drafts), TpMirror::kSpecLogits, 1 + (int)drafts.size());
     deferred_ = false;  // (engine_compact.h)
@@ -984,7 +990,8 @@
     const int T = 1 + (int)drafts.size();
     if (drafts.empty() || (int)drafts.size() > max_drafts()) throw std::runtime_error("verify: too many drafts");
     if (pos + T > ctx) throw std::runtime_error("context overflow");
-    flush_mtp_pending();
+    if (!pp_last()) pp_out_->assign((size_t)T * hp.hce(), 0.0f);  // (a stage before the last: its rows, not logits)
+    if (has_mtp) flush_mtp_pending();
     std::vector<int> toks{tok};
     toks.insert(toks.end(), drafts.begin(), drafts.end());
     last_drafts_ = drafts;
@@ -992,13 +999,24 @@
     if (hp.hc && hp.ple_layer >= 0) hc_spec_save(tok);  // (before embed: it advances the token ids)
     else if (hp.qsa_own) qsa_spec_save();               // (the QSA 27B: its tails, engine_qwen.h)
     ring_guard(T);  // (Gemma: a snapshot's rings' window, see Engine::forward)
-    embed(toks.data(), T, 16);
+    if (pp_first()) embed(toks.data(), T, 16);
+    else {  // (a layer split's later stage: the stage before's rows, as forward)
+      pp_load(0, T, 16, x_);
+      if (has_ple()) ple_embed_tokens(toks.data(), T);
+    }
     if (dfl_) dfl_window(pos, T);
     spec_ = !gemma_mtp_;
     for (auto& L : layers_) run_layer(L, T, 16);
     fail_point();
     spec_ = false;
     pos += T;
+    if (!pp_last()) {  // (an earlier stage: its rows to the next one, no head)
+      pp_save(0, T, x_);
+      if (pos > written_hi_) written_hi_ = pos;
+      collect_profile();
+      static const std::vector<float> none;
+      return none;
+    }
     head_rows(0, T, out_norm_, has_mtp ? hver_ : nullptr);
     if (!skip_logits_read())  // (engine_compact.h)
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, logits_, CL_TRUE, 0, (size_t)n_logits() * T * 4, spec_logits_host_.data(),

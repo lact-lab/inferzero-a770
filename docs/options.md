@@ -157,7 +157,7 @@ On Windows: `zero-server start -Opt <id>` turns one on (kept for later starts), 
 - **Cost:** about one card's speed for one request (a token visits each GPU in turn).
 - **Output:** the same, bit for bit.
 - **Measured:** bit for bit against one GPU (ARC_TP_SIM, the 4B and 27B, 2 and 3 GPUs); an A770 pair not measured yet.
-- **Note:** needs --gpus 2 or more; Qwen dense only; no --mtp, images, saved prompts or sessions yet.
+- **Note:** needs --gpus 2 or more; Qwen dense, MoE, Flash Next; --mtp works; no images, saved prompts or sessions yet.
 - **Works with:** needs `--gpus 2` or more; not with Multi-GPU sums; not with Attention: sparse (on) or full (off); not with Attention by kv-head (3+ GPUs).
 - **More:** [docs/multi-gpu.md](multi-gpu.md), experimental.
 

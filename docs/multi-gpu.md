@@ -288,6 +288,10 @@ fit in what is left of GPU 0's share, the run goes on without drafting and says 
 verify pass routes to more experts per row: Ornith 35B-A3B lost 12-15 % at 3 drafts and gained up to 18 % at 1
 (`--mtp-drafts 1`). `ARC_MTP_TRACE=1` prints the placement and the draft ids per shard.
 
+MTP drafting is on in a layer split since 2026-12-10 (T030): the last stage drafts with its MTP block, every
+stage verifies the drafts in one pass and rolls its own recurrent state back on rejected drafts (the same text as
+plain, the drafts are only proposals).
+
 DFlash2 drafting and the NPU are off in a split model. Copy drafting (`serverz --mtp --copy-draft`) works on
 the tensor split since 2026-12-10 (#140 by catduckgnaf): the drafts come from the context, so no drafter runs, and
 the split only verifies them. Three Pro B50s, a fresh server per run, A B B A: the 27B's code edit 29.5 -> 33.8
