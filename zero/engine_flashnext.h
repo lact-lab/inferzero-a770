@@ -477,7 +477,11 @@
   }
   // before a verification pass: the PLE / QSA state and the token ids before it (see hc_rollback)
   void hc_spec_save(int tok) {
-    if (!has_ple()) return;
+    // (a layer-split stage without the PLE layer saves its QSA tails alone into qsa_bak_; token ids live on PLE stage)
+    if (!has_ple()) {
+      if (stage_qsa_count() > 0 && qsa_bak_) qsa_spec_save();
+      return;
+    }
     spec_prev_[0] = ple_prev_[0];
     spec_prev_[1] = ple_prev_[1];
     spec_tok_ = tok;
@@ -488,7 +492,11 @@
   // every QSA layer's tail as after the pass's first `rows` tokens (the state before the pass, then the same kernels
   // over those rows of the pass)
   void hc_rollback(int rows) {
-    if (!has_ple()) return;
+    // (as hc_spec_save: a stage without the PLE layer rolls its QSA tails back alone)
+    if (!has_ple()) {
+      if (stage_qsa_count() > 0 && qsa_bak_) qsa_rollback(rows);
+      return;
+    }
     const int p0 = pos - 1 - (int)last_drafts_.size(), pl = ple_local();
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, hc_bak_, layers_[pl].conv_state, 0, ple_hist_off(),
                                  conv_bytes() - ple_hist_off(), 0, nullptr, nullptr));

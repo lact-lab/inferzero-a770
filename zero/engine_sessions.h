@@ -902,7 +902,7 @@
   cl_mem rgu_out_ = nullptr, rgu_gu_ = nullptr;
   cl_mem qz_out_ = nullptr, qz_z_ = nullptr, qz_ab_ = nullptr;  // stacked DeltaNet input projections' output, its views
   bool has_qz_ = false;
-  size_t mem_mtp_ = 0, mem_bufs_ = 0, mem_load_ = 0;  // GPU bytes: MTP block / drafter, working buffers, after loading
+  size_t mem_mtp_ = 0, mem_mtp_rb_ = 0, mem_bufs_ = 0, mem_load_ = 0;  // GPU bytes: MTP, rollback, buffers, load
   // router rows padded to 128 (512 bytes: the shared-expert part of rgu_out_ starts at a sub-buffer alignment)
   int rgu_rows() const { return (hp.router_rows() + 127) / 128 * 128; }
   size_t stage_need_q_[kRoles] = {}, stage_need_h_[kRoles] = {};

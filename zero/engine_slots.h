@@ -47,6 +47,7 @@
     return m;
   }
   size_t loaded_bytes() const { return mem_load_; }
+  size_t mtp_rollback_bytes() const { return mem_mtp_rb_; }
   double w8_partial_bytes() const { return w8_part_bytes_; }  // (layer matrices' resident W8 of a just-in-time model)
   bool tight() const { return tight_; }                  // (plan_tight: weights over 85 % of an iGPU's share)
   size_t host_weight_bytes() const { return host_bytes_; }  // (weights in host memory: plan_tight)
@@ -85,6 +86,11 @@
     return n;
   }
   size_t qsa_tail_bytes() const { return qsa_host() < 0 ? (size_t)stage_qsa_count() * 4096 : 0; }
+  // (a verification pass's tails backup, qsa_bak_: the host layer's conv_state region, or the stage's own tail
+  //  pages; by formula so dry probes (--ctx auto) get the exact count without a buffer allocated)
+  size_t qsa_bak_bytes() const {
+    return qsa_host() >= 0 ? conv_bytes() - qsa_tail_off(0) : (size_t)stage_qsa_count() * 4096;
+  }
   // GPU bytes of the server's two recurrent-state snapshots
   size_t snapshot_bytes() const {
     if (hp.inkling) return 2 * (ink_conv_bytes() + (size_t)hp.n_embd * 4);  // (the conv arena, the drafter's row)
@@ -519,7 +525,7 @@
   //  passes without kernels (launch_dry) need the routing real, so not with these)
   bool expert_cache() const { return xc_ != nullptr; }
   // (not the QSA 27B yet: its tails would need the roll-back per row of the batched pass)
-  bool batch_verify_ok() const { return batch_ok() && has_mtp && !gemma_mtp_ && !hp.hc && !hp.qsa_own; }
+  bool batch_verify_ok() const { return batch_ok() && has_mtp && !gemma_mtp_ && !hp.hc && !hp.qsa_own && !pp_front_; }
   const std::vector<float>& forward_batch(const std::vector<int>& slots, const std::vector<int>& toks) {
     TP_MIRROR(forward_batch(slots, toks), TpMirror::kBatch, (int)slots.size());
     const int B = (int)slots.size();
@@ -827,6 +833,7 @@
                (size_t)(1 + kMaxDrafts) * 2 * hp.ssm_nv * 4;
       }
     n += qsa_tail_bytes();
+    if (hp.hc && !has_ple() && spec && stage_qsa_count() > 0) n += qsa_bak_bytes();
     if (has_mtp) n += mtp_hw() * 4 * (1 + max_drafts() + 1 + max_drafts());  // (hlast_, hpend_, hver_)
     n += dfl_l_.size() * 2 * (size_t)dfl_R_ * dfl_nkv_ * 128 * 4;
     if (dfl_) n += (size_t)batch_rows_ * hp.n_embd * 4;
