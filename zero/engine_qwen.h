@@ -204,9 +204,9 @@
       run("qsa", k, 1, &g1, &l1);
     }
   }
-  // The QSA 27B with drafting (verify / verify_done): the tails before a verification pass, put back with the
-  // accepted rows' keys when drafts are rejected (Flash Next does it in hc_spec_save / hc_rollback, with its PLE
-  // state). qsa_bak_ is a slot role: a slot's pass may be settled after other slots ran
+  // QSA 27B and non-PLE Flash Next / Qwen4 stages with drafting (verify / verify_done): the tails before a
+  // verification pass, put back with the accepted rows' keys when drafts are rejected (the PLE stage does it in
+  // hc_spec_save / hc_rollback). qsa_bak_ is a slot role: a slot's pass may be settled after other slots ran
   void qsa_spec_save() {
     const int qh = qsa_host();
     if (qh >= 0)

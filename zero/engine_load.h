@@ -999,6 +999,9 @@
   // them as the model's own; its output / token_embd are not taken (the model's are used: drafts are verified anyway).
   // Runs before load_hparams (no pointer into f_'s tensor list is kept yet). Without --mtp: nothing.
   void adopt_mtp_file() {
+    // (runs before load_hparams(), where hp.n_layer is still 0, so pp_last() cannot be used here;
+    //  PpEngine::stage_options() clears mtp_block on earlier stages)
+    if (opt.pp_size > 1 && !opt.mtp_block) return;
     const std::string a = f_.get_str("general.architecture");
     // (--draft dflash without a DFlash2 folder still drafts with the block, as init() decides after this)
     // (qwen35: a fine-tune shipped without its nextn block takes its base model's, e.g. the Qwen3.8 27B
@@ -1133,7 +1136,9 @@
           L.xin = buf(rows * hp.conv_dim() * 4);
           L.qkvin = buf(rows * hp.conv_dim() * 4);
           L.abin = buf(rows * 2 * hp.ssm_nv * 4);
-          mem_mtp_ += gpu_bytes - g0;  // (the state of a verification pass, for rejected drafts)
+          const size_t rb = gpu_bytes - g0;
+          mem_mtp_ += rb;  // (the state of a verification pass, for rejected drafts)
+          mem_mtp_rb_ += rb;
         }
       } else {
         // ARC_TP_ATT_KVSPLIT: idle shards still load their one kv-head's weights and KV cache; attention compute is skipped.

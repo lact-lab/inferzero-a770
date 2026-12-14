@@ -12,8 +12,9 @@
 // What it is for: a model that a card cannot hold alone without paging, cards of different kinds, and links too slow
 // for the tensor split's sums per layer. What it is not: faster for one request than one card that holds the model,
 // since a token visits every stage in turn (the tensor split is the fast form on well-linked matching cards).
-// Not yet (QUEUE): MTP over the stages, saved prompts and sessions in the server, the prompts pipelined over the
-// stages (L3), two requests in flight (L4).
+// MTP placement on pp_last() (GPU 0) and per-stage rollback state are supported; the shared drafting loop
+// integration waits on the multi-GPU drafter tidy-up (#161, #185). Not yet (QUEUE): saved prompts and sessions in
+// the server, the prompts pipelined over the stages (L3), two requests in flight (L4).
 #pragma once
 #include <memory>
 #include <string>
@@ -71,20 +72,25 @@ class PpEngine {
   }
   // a stage's options: its layers, the MTP block only on the last, the NPU off (its table is by the global layer
   // number, sized by layers_: a stage not from layer 0 would read past it)
-  static EngineOptions stage_options(const EngineOptions& o, const std::vector<int>& c, int r) {
+  static EngineOptions stage_options(const EngineOptions& o, const std::vector<int>& c, int r, bool mtp_on = true) {
     EngineOptions so = o;
     so.pp_begin = c[r];
     so.pp_end = c[r + 1];
     so.pp_size = (int)c.size() - 1;
-    // (no stage drafts, the last neither: before 2026-11-27 the last kept opt.mtp, so runz --split layer --mtp loaded
-    //  the MTP block there while the line below said plain decoding; serverz cleared it first)
-    so.mtp = false;
+    // (every stage keeps so.mtp when mtp_on: its recurrent layers and non-PLE QSA stages hold verification rollback
+    //  state for rejected drafts. The MTP block, external head and reduced draft head load on pp_last() only)
+    so.mtp = o.mtp && mtp_on;
+    if (r + 1 < so.pp_size) {
+      so.mtp_block = false;
+      so.mtp_model.clear();
+      so.mtp_vocab = 0;
+    }
     so.dflash.clear();
-    // (said once: the stages do not drive MTP or a drafter yet, so a layer split decodes plainly; #92)
-    if (o.mtp || !o.dflash.empty()) {
+    if (!o.dflash.empty()) {
       static std::once_flag said;
       std::call_once(said, [] {
-        zlog::eprintf("inferzero: MTP / drafting is not used on a split model yet (--gpus 2 or more): plain decoding\n");
+        zlog::eprintf("inferzero: DFlash2 is not used on a split model yet: the MTP block (a layer split) or plain "
+                      "decoding\n");
       });
     }
     so.npu = 0;
@@ -152,38 +158,111 @@ class PpEngine {
     }
     // (each stage's fit, said before any of them loads: a dry probe per stage on its own GPU, with the exact plan the
     //  load gives it (its host weights, the RAM tier), so a GPU that cannot hold its layers is refused here with ways
-    //  out, not paged into a TDR at the first prompt (issue #163). The auto VRAM shares are checked hard: they cut by
-    //  the free VRAM, and a stage that does not fit says the cut itself cannot work; a hand-given --tensor-split keeps
-    //  the one-GPU rule, the load's own warning, unless no context fits at all)
-    if (!o.dry && !sim()) {
-      const double GiB = 1073741824.0;
+    //  out, not paged into a TDR at the first prompt (issue #163). With --mtp, probe with MTP first: if MTP or its
+    //  per-stage rollback state pushes a GPU over its share while plain fits, warn and fall back to plain decoding)
+    const double GiB = 1073741824.0;
+    auto make_probe_opts = [&](int r, bool mtp_on) {
+      EngineOptions dp = stage_options(o, c, r, mtp_on);
+      if (r < (int)host_gb.size() && host_gb[r] >= 0 && dp.host_weights_gb < 0) dp.host_weights_gb = host_gb[r];
+      if (ram_gb[r] >= 0) dp.expert_ram_gb = ram_gb[r], dp.expert_ram_auto = true;
+      dp.dry = true;
+      return dp;
+    };
+    auto stage_fits = [&](const Engine& probe) {
+      if (!sim()) return probe.fits_share();
+      const double slack = probe.host_weight_bytes() > 0 ? 0.0 : (double)Engine::driver_slack();
+      return (double)probe.gpu_bytes <= (double)probe.device_mem() / n - slack;
+    };
+    auto throw_unfit = [&](int r, const Engine& probe) {
+      const int fit = probe.max_fitting_ctx();
+      std::string host;
+      if (probe.host_weight_bytes() > 0)
+        host = " plus " + std::to_string(probe.host_weight_bytes() >> 20) + " MiB of weights in host memory";
+      char b[512];
+      snprintf(b, sizeof b, "does not fit on GPU %d (stage %d, layers %d-%d): %.2f GiB for a context of %d%s, "
+                            "over the %.2f GiB share less %.1f for the driver; %s--tensor-split moves the cut, "
+                            "or fewer GPUs (--gpus 1)",
+               gpu_of(r, n), r, c[r], c[r + 1] - 1, probe.gpu_bytes / GiB, probe.ctx, host.c_str(),
+               probe.device_mem() / GiB, Engine::driver_slack() / GiB,
+               (fit > 0 ? "--ctx " + std::to_string(fit) + " fits; " : "no context fits; ").c_str());
+      throw std::runtime_error(b);
+    };
+    bool mtp_want = o.mtp;
+    bool mtp_probed = false;
+    if (!o.dry && o.mtp) {
+      struct ProbeInfo {
+        bool fits = true, placed = false;
+        size_t gpu = 0, rb = 0, mem = 0;
+        double mtp = 0, kv = 0, slack = 0;
+      };
+      std::vector<ProbeInfo> info(n);
+      int fail_r = -1;
       for (int r = 0; r < n; ++r) {
         zrt::cur = zrt::devs[gpu_of(r, n)];
-        EngineOptions dp = stage_options(o, c, r);
-        if (r < (int)host_gb.size() && host_gb[r] >= 0 && dp.host_weights_gb < 0) dp.host_weights_gb = host_gb[r];
-        if (ram_gb[r] >= 0) dp.expert_ram_gb = ram_gb[r], dp.expert_ram_auto = true;
-        dp.dry = true;
-        Engine probe(path, dp);
-        if (!probe.fits_share() && (is_auto || probe.max_fitting_ctx() == 0)) {
-          const int fit = probe.max_fitting_ctx();
-          std::string host;
-          if (probe.host_weight_bytes() > 0)
-            host = " plus " + std::to_string(probe.host_weight_bytes() >> 20) + " MiB of weights in host memory";
-          char b[512];
-          snprintf(b, sizeof b, "does not fit on GPU %d (stage %d, layers %d-%d): %.2f GiB for a context of %d%s, "
-                                "over the %.2f GiB share less %.1f for the driver; %s--tensor-split moves the cut, "
-                                "or fewer GPUs (--gpus 1)",
-                   gpu_of(r, n), r, c[r], c[r + 1] - 1, probe.gpu_bytes / GiB, probe.ctx, host.c_str(),
-                   probe.device_mem() / GiB, Engine::driver_slack() / GiB,
-                   (fit > 0 ? "--ctx " + std::to_string(fit) + " fits; " : "no context fits; ").c_str());
-          throw std::runtime_error(b);
+        Engine probe(path, make_probe_opts(r, true));
+        ProbeInfo& pi = info[r];
+        pi.fits = stage_fits(probe);
+        pi.placed = probe.mtp_placed();
+        pi.gpu = probe.gpu_bytes;
+        pi.rb = probe.mtp_rollback_bytes();
+        pi.mem = probe.device_mem();
+        pi.slack = probe.host_weight_bytes() > 0 ? 0 : Engine::driver_slack();
+        pi.mtp = probe.mem_parts(probe.ctx).mtp;
+        pi.kv = (double)probe.mtp_kv_bytes(probe.ctx);
+        if (!pi.fits && fail_r < 0) fail_r = r;
+      }
+      if (!info.back().placed) {
+        mtp_want = false;
+        if (!o.copy_draft)
+          LOG_WRN("--mtp with --gpus %d --split layer: no MTP block found (or not supported for this model): "
+                  "plain decoding\n", n);
+      } else if (fail_r >= 0) {
+        zrt::cur = zrt::devs[gpu_of(fail_r, n)];
+        Engine plain(path, make_probe_opts(fail_r, false));
+        if (stage_fits(plain) || (!sim() && !is_auto && plain.max_fitting_ctx() > 0)) {
+          const double lim = ((double)info[fail_r].mem / (sim() ? n : 1) - (double)info[fail_r].slack) / GiB;
+          LOG_WRN("--mtp with --gpus %d --split layer: MTP does not fit on GPU %d (stage %d, layers %d-%d: %.2f GiB "
+                  "with MTP vs %.2f GiB plain, limit %.2f GiB): MTP is off for this run\n",
+                  n, gpu_of(fail_r, n), fail_r, c[fail_r], c[fail_r + 1] - 1, info[fail_r].gpu / GiB,
+                  plain.gpu_bytes / GiB, lim);
+          mtp_want = false;
+        } else if (!sim() && (is_auto || plain.max_fitting_ctx() == 0)) {
+          throw_unfit(fail_r, plain);
         }
+      } else {
+        mtp_probed = true;
+      }
+      static const bool trace = getenv("ARC_MTP_TRACE") && atoi(getenv("ARC_MTP_TRACE")) != 0;
+      if (trace) {
+        for (int r = 0; r < n; ++r) {
+          const ProbeInfo& pi = info[r];
+          if (r + 1 < n) {
+            zlog::eprintf("MTP_PLACEMENT stage=%d gpu=%d bytes=0 rollback=%zu fit=%d "
+                          "(not loaded here: the MTP layer is on GPU 0)\n",
+                          r, gpu_of(r, n), pi.rb, pi.fits ? 1 : 0);
+          } else {
+            const double mtp_blk = std::max(0.0, pi.mtp - (double)pi.rb);
+            const double mtp_b = pi.mtp + pi.kv;
+            const double base = (double)pi.gpu - mtp_b;
+            const double left = std::max(0.0, (double)pi.mem / (sim() ? n : 1) - (double)pi.slack - base);
+            zlog::eprintf("MTP_PLACEMENT stage=%d gpu=0 bytes=%.0f (mtp=%.0f, kv=%.0f, rollback=%zu) left=%.0f "
+                          "fit=%d\n",
+                          r, mtp_b, mtp_blk, pi.kv, pi.rb, left, pi.fits ? 1 : 0);
+          }
+        }
+      }
+    }
+    if (!o.dry && !sim() && !mtp_probed) {
+      for (int r = 0; r < n; ++r) {
+        zrt::cur = zrt::devs[gpu_of(r, n)];
+        Engine probe(path, make_probe_opts(r, mtp_want));
+        if (!probe.fits_share() && (is_auto || probe.max_fitting_ctx() == 0)) throw_unfit(r, probe);
       }
     }
     try {
       for (int r = 0; r < n; ++r) {
         zrt::cur = zrt::devs[gpu_of(r, n)];
-        EngineOptions so = stage_options(o, c, r);
+        EngineOptions so = stage_options(o, c, r, mtp_want);
         if (r < (int)host_gb.size() && host_gb[r] >= 0 && so.host_weights_gb < 0) so.host_weights_gb = host_gb[r];
         if (ram_gb[r] >= 0) so.expert_ram_gb = ram_gb[r], so.expert_ram_auto = true;  // (0: no tier; automatic, not hand-set)
         stages_.push_back(std::make_unique<Engine>(path, so));
@@ -199,6 +278,18 @@ class PpEngine {
       throw;
     }
     rows_.resize(n);
+    mtp_on_ = stages_.back()->mtp_placed();
+    if (!o.dry && o.mtp) {
+      zlog::eprintf("inferzero: MTP drafting on the split: %s\n",
+                    mtp_on_ ? "on (the MTP layer is on GPU 0)" : "off (plain decoding)");
+      if (mtp_on_) {
+        zlog::eprintf("inferzero: MTP rollback state by stage:");
+        for (int r = 0; r < n; ++r)
+          zlog::eprintf("%s GPU %d (stage %d) %.1f MiB", r ? "," : "", gpu_of(r, n), r,
+                        stages_[r]->mtp_rollback_bytes() / 1048576.0);
+        zlog::eprintf("\n");
+      }
+    }
   }
   ~PpEngine() {  // (each stage freed on its own GPU)
     zrt::Dev* const saved = zrt::cur;
@@ -214,6 +305,11 @@ class PpEngine {
   // the tokens through every stage; the last stage's logits (as Engine::forward). runz's path; the server's goes
   // through the mirror
   const std::vector<float>& forward(const int* tokens, int n) {
+    // (the last stage's mirror, when serve() gave it one: this loop runs every stage itself, so the last stage's
+    //  call must not run the earlier ones a second time)
+    PpEngine* const front = stages_.back()->pp_front_;
+    stages_.back()->pp_front_ = nullptr;
+    struct FrontBack { Engine& e; PpEngine* f; ~FrontBack() { e.pp_front_ = f; } } front_back{*stages_.back(), front};
     zrt::Dev* const saved = zrt::cur;
     struct Back { zrt::Dev* s; ~Back() { zrt::cur = s; } } back{saved};
     const int S = stages();
@@ -236,6 +332,10 @@ class PpEngine {
     return none;
   }
   void reset() {
+    // (as forward above: with the last stage driven through the mirror, this loop must not be mirrored a second time)
+    PpEngine* const front = stages_.back()->pp_front_;
+    stages_.back()->pp_front_ = nullptr;
+    struct FrontBack { Engine& e; PpEngine* f; ~FrontBack() { e.pp_front_ = f; } } front_back{*stages_.back(), front};
     zrt::Dev* const saved = zrt::cur;
     for (int r = 0; r < stages(); ++r) {
       zrt::cur = zrt::devs[gpu_of(r, stages())];
@@ -275,6 +375,7 @@ class PpEngine {
   // a stage that failed after an earlier one had run the call: the stages are out of step until the model is
   // loaded again (/health says so, as a broken tensor split)
   bool broken() const { return broken_; }
+  bool mtp_drafting() const { return mtp_on_; }
 
  private:
   friend void pp_mirror_start(Engine& last, const std::function<void(Engine&)>& f);
@@ -283,6 +384,7 @@ class PpEngine {
   std::vector<std::unique_ptr<Engine>> stages_;
   std::vector<std::vector<float>> rows_;  // (stage r's output rows, the next stage's input)
   bool broken_ = false;
+  bool mtp_on_ = false;
   std::function<bool()> cancel_saved_;  // (the last stage's cancel, off during a mirrored call)
 };
 

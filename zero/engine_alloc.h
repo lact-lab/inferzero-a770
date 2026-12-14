@@ -40,7 +40,17 @@
       qsa_sc_ = buf((size_t)256 * qsa_blocks(ctx) * 4 + 64);
       qsa_mask_ = buf(M * (size_t)qsa_mask_words(ctx) * 4 + 64);
       if (attn_plan().qsl) qsa_tl_ = buf((size_t)8 * qsa_tls(ctx) * 4);
-      if (hp.qsa_own) qsa_bak_ = buf(conv_bytes() - qsa_tail_off(0));  // (the QSA 27B's tails, see qsa_spec_save)
+      // (verification tails backup, see qsa_spec_save: QSA 27B, and a Flash Next / Qwen4 stage without its PLE
+      //  layer when drafting, whose tails hc_bak_ does not hold because the PLE layer sits on another stage)
+      if (hp.qsa_own || (hp.hc && !has_ple() && (opt.mtp || copy_on()))) {
+        const size_t g0 = gpu_bytes;
+        qsa_bak_ = buf(qsa_bak_bytes());
+        if (!hp.qsa_own) {
+          const size_t rb = gpu_bytes - g0;
+          mem_mtp_ += rb;
+          mem_mtp_rb_ += rb;
+        }
+      }
     }
     asc_ = buf(M * (maxK / 32) * 4 * (q2mm_ ? 2 : 1));
     if (hp.moe) asct_ = buf(M * (hp.n_embd / 32) * 4);

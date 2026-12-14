@@ -886,7 +886,7 @@
   // (a verification pass on Flash Next: the PLE / QSA state before it, the pass's PLE conv rows and the token ids
   //  before it, so that verify_done() rebuilds the state after the accepted tokens)
   cl_mem hc_bak_ = nullptr, ple_sv_ = nullptr;
-  cl_mem qsa_bak_ = nullptr;  // (the QSA 27B: its tails before a verification pass, see qsa_spec_save)
+  cl_mem qsa_bak_ = nullptr;  // (QSA 27B and non-PLE Flash Next / Qwen4 stages: tails before verify, qsa_spec_save)
   int spec_prev_[2] = {-1, -1}, spec_tok_ = -1;
   const GgufTensor* tok_embd_ = nullptr;
   // activations
@@ -902,7 +902,7 @@
   cl_mem rgu_out_ = nullptr, rgu_gu_ = nullptr;
   cl_mem qz_out_ = nullptr, qz_z_ = nullptr, qz_ab_ = nullptr;  // stacked DeltaNet input projections' output, its views
   bool has_qz_ = false;
-  size_t mem_mtp_ = 0, mem_bufs_ = 0, mem_load_ = 0;  // GPU bytes: MTP block / drafter, working buffers, after loading
+  size_t mem_mtp_ = 0, mem_mtp_rb_ = 0, mem_bufs_ = 0, mem_load_ = 0;  // GPU bytes: MTP, rollback, buffers, load
   // router rows padded to 128 (512 bytes: the shared-expert part of rgu_out_ starts at a sub-buffer alignment)
   int rgu_rows() const { return (hp.router_rows() + 127) / 128 * 128; }
   size_t stage_need_q_[kRoles] = {}, stage_need_h_[kRoles] = {};
