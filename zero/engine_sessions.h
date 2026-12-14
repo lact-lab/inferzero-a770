@@ -886,7 +886,7 @@
   // (a verification pass on Flash Next: the PLE / QSA state before it, the pass's PLE conv rows and the token ids
   //  before it, so that verify_done() rebuilds the state after the accepted tokens)
   cl_mem hc_bak_ = nullptr, ple_sv_ = nullptr;
-  cl_mem qsa_bak_ = nullptr;  // (the QSA 27B: its tails before a verification pass, see qsa_spec_save)
+  cl_mem qsa_bak_ = nullptr;  // (QSA 27B and non-PLE Flash Next / Qwen4 stages: tails before verify, qsa_spec_save)
   int spec_prev_[2] = {-1, -1}, spec_tok_ = -1;
   const GgufTensor* tok_embd_ = nullptr;
   // activations
