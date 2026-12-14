@@ -72,17 +72,42 @@ inline bool parse(const std::string& s, size_t n, std::vector<int>& o) {
 }
 
 // The cache file: a line per set of GPUs, "key<TAB>order<TAB>note" (the note: the links as measured, for people).
-// load: the order kept for this key, if it is one of n GPUs
-inline bool load(const std::filesystem::path& file, const std::string& k, size_t n, std::vector<int>& o) {
+// load: the order kept for this key, if it is one of n GPUs (optional note_out receives the 3rd column)
+inline bool load(const std::filesystem::path& file, const std::string& k, size_t n, std::vector<int>& o,
+                 std::string* note_out = nullptr) {
   std::ifstream f(file);
   std::string line;
   while (std::getline(f, line)) {
     const size_t t1 = line.find('\t');
     if (t1 == std::string::npos || line.compare(0, t1, k) != 0 || t1 != k.size()) continue;
     const size_t t2 = line.find('\t', t1 + 1);
-    return parse(line.substr(t1 + 1, t2 == std::string::npos ? std::string::npos : t2 - t1 - 1), n, o);
+    if (!parse(line.substr(t1 + 1, t2 == std::string::npos ? std::string::npos : t2 - t1 - 1), n, o)) return false;
+    if (note_out) *note_out = t2 != std::string::npos ? line.substr(t2 + 1) : std::string();
+    return true;
   }
   return false;
+}
+
+// Parse "GPU 0 <id>: host -> <h2d>, -> host <d2h> GB/s; ..." into min(h2d, d2h) per driver GPU 0..n-1.
+inline std::vector<double> parse_note_gbps(const std::string& note, size_t n) {
+  if (n == 0 || note.empty()) return {};
+  std::vector<double> out(n, 0.0);
+  for (size_t k = 0; k < n; ++k) {
+    const std::string tag = "GPU " + std::to_string(k) + " ";
+    size_t pos = note.rfind(tag, 0) == 0 ? 0 : note.find("; " + tag);
+    if (pos == std::string::npos) return {};
+    const size_t end = note.find("; ", pos + 2);
+    const std::string seg = note.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+    const size_t p_h2d = seg.find("host -> ");
+    const size_t p_d2h = seg.find("-> host ");
+    if (p_h2d == std::string::npos || p_d2h == std::string::npos) return {};
+    const double h2d = strtod(seg.c_str() + p_h2d + 8, nullptr);
+    const double d2h = strtod(seg.c_str() + p_d2h + 8, nullptr);
+    const double bw = std::min(h2d, d2h);
+    if (!(bw > 0.0)) return {};
+    out[k] = bw;
+  }
+  return out;
 }
 
 // save: this key's line replaced (other keys' lines kept), written to a temporary file and renamed over the old one

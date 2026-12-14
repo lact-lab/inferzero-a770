@@ -2209,6 +2209,11 @@ struct ClRt {
     }();
     return ord;
   }
+  // Measured host link bandwidth (GB/s, min(h2d, d2h)) in logical GPU order 0..n-1, populated by link_order().
+  static std::vector<double>& gpu_link_gbps() {
+    static std::vector<double> bw;
+    return bw;
+  }
   // The GPUs the program will split a model over (--gpus N; 1: one GPU), set by runz and the server from their
   // arguments before the first engine starts, for link_order
   static int& split_gpus() {
@@ -2262,22 +2267,30 @@ struct ClRt {
     const std::filesystem::path file = app_dir() / "gpu_order.txt";
     const std::string key = gpuorder::key(ver, g);
     std::vector<int> o;
-    if (gpuorder::load(file, key, n, o)) {
+    std::string note;
+    std::vector<double> driver_gbps;
+    if (gpuorder::load(file, key, n, o, &note)) {
+      driver_gbps = gpuorder::parse_note_gbps(note, n);
       const std::string file_text = plat::path_utf8(file);
       zlog::eprintf("inferzero: GPU order %s, from the host links timed before (%s)\n", gpuorder::join(o).c_str(),
                     file_text.c_str());
     } else {
       if (!time_host_links(drv, all, g)) { LOG_WRN("inferzero: the GPUs' host links could not be timed: the driver's order\n"); return; }
       o = gpuorder::rank(g);
-      std::string note;
+      driver_gbps.resize(n);
       char b[96];
       for (size_t k = 0; k < n; ++k) {
+        driver_gbps[k] = g[k].gbps();
         snprintf(b, sizeof b, "%sGPU %zu %s: host -> %.1f, -> host %.1f GB/s", k ? "; " : "", k, g[k].id.c_str(), g[k].h2d, g[k].d2h);
         note += b;
       }
       zlog::eprintf("inferzero: GPU order %s, from the host links (%s)\n", gpuorder::join(o).c_str(), note.c_str());
       if (!gpuorder::save(file, key, o, note))
         LOG_WRN("inferzero: cannot write %s: the links are timed again next start\n", plat::path_utf8(file).c_str());
+    }
+    if (driver_gbps.size() == n) {
+      gpu_link_gbps().resize(n);
+      for (size_t k = 0; k < n; ++k) gpu_link_gbps()[k] = driver_gbps[(size_t)o[k]];
     }
     bool same = true;  // (the driver's own order: nothing to change)
     for (size_t k = 0; k < o.size(); ++k) same = same && o[k] == (int)k;

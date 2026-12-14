@@ -99,6 +99,111 @@ class PpEngine {
     return so;
   }
   static bool sim() { return getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0; }
+  // ARC_PP_ASYM=1 (opt-in): keep slow-link GPUs 100% expert-resident when a MoE overflows total VRAM,
+  // concentrating overflow layers and automatic RAM tier onto fast-link GPUs.
+  static bool asym_on() {
+    static const bool on = getenv("ARC_PP_ASYM") && atoi(getenv("ARC_PP_ASYM")) != 0;
+    return on;
+  }
+  // Asymmetric layer cut: keep slow-link stages (link < 50% of fastest) within vram_cap when total_exp > total_cap.
+  static std::vector<int> asym_cut_layers(const std::vector<uint64_t>& layer_exp, int n,
+                                          const std::vector<double>& vram_cap,
+                                          const std::vector<double>& link_gbps) {
+    const int NL = (int)layer_exp.size();
+    if (n < 2 || NL < n || (int)vram_cap.size() != n || (int)link_gbps.size() != n) return {};
+    uint64_t total_exp = 0;
+    for (uint64_t b : layer_exp) total_exp += b;
+    double total_cap = 0.0, best_bw = 0.0;
+    for (int g = 0; g < n; ++g) {
+      total_cap += std::max(0.0, vram_cap[(size_t)g]);
+      best_bw = std::max(best_bw, link_gbps[(size_t)g]);
+    }
+    if (total_exp == 0 || (double)total_exp <= total_cap || !(best_bw > 0.0)) return {};
+    std::vector<bool> is_slow(n, false);
+    int slow_cnt = 0, fast_cnt = 0;
+    for (int g = 0; g < n; ++g) {
+      is_slow[(size_t)g] = link_gbps[(size_t)g] > 0.0 && link_gbps[(size_t)g] < best_bw * 0.5;
+      if (is_slow[(size_t)g]) ++slow_cnt;
+      else ++fast_cnt;
+    }
+    if (slow_cnt == 0 || fast_cnt == 0) return {};
+    std::vector<int> cnt(n, 1);
+    int rem = NL - n;
+    int cur = 0;
+    for (int r = 0; r < n; ++r) {
+      const int g = gpu_of(r, n);
+      if (is_slow[(size_t)g]) {
+        uint64_t sum = (cur < NL) ? layer_exp[(size_t)cur] : 0;
+        while (rem > 0 && cur + cnt[(size_t)r] < NL &&
+               (double)(sum + layer_exp[(size_t)(cur + cnt[(size_t)r])]) <= vram_cap[(size_t)g]) {
+          sum += layer_exp[(size_t)(cur + cnt[(size_t)r])];
+          ++cnt[(size_t)r];
+          --rem;
+        }
+      }
+      cur += cnt[(size_t)r];
+    }
+    if (rem > 0) {
+      double fast_cap = 0.0;
+      int last_fast = -1;
+      for (int r = 0; r < n; ++r) {
+        const int g = gpu_of(r, n);
+        if (!is_slow[(size_t)g]) {
+          fast_cap += std::max(1.0, vram_cap[(size_t)g]);
+          last_fast = r;
+        }
+      }
+      int left = rem;
+      for (int r = 0; r < n; ++r) {
+        const int g = gpu_of(r, n);
+        if (is_slow[(size_t)g]) continue;
+        const int add = (r == last_fast) ? left
+                                         : std::min(left, (int)(rem * std::max(1.0, vram_cap[(size_t)g]) / fast_cap));
+        cnt[(size_t)r] += add;
+        left -= add;
+      }
+    }
+    std::vector<int> c(n + 1, 0);
+    for (int r = 0; r < n; ++r) c[(size_t)(r + 1)] = c[(size_t)r] + cnt[(size_t)r];
+    return c;
+  }
+  // Normalized overflow expert bytes per stage for automatic RAM tier allocation.
+  static std::vector<double> asym_ram_shares(const std::vector<uint64_t>& layer_exp, const std::vector<int>& c,
+                                             int n, const std::vector<double>& vram_cap) {
+    if ((int)c.size() != n + 1 || (int)vram_cap.size() != n) return {};
+    std::vector<double> ov(n, 0.0);
+    double sum = 0.0;
+    for (int r = 0; r < n; ++r) {
+      uint64_t st_exp = 0;
+      for (int l = c[(size_t)r]; l < c[(size_t)(r + 1)] && l < (int)layer_exp.size(); ++l)
+        st_exp += layer_exp[(size_t)l];
+      ov[(size_t)r] = std::max(0.0, (double)st_exp - std::max(0.0, vram_cap[(size_t)gpu_of(r, n)]));
+      sum += ov[(size_t)r];
+    }
+    if (!(sum > 0.0)) return {};
+    for (double& x : ov) x /= sum;
+    return ov;
+  }
+  static void inspect_moe_layers(const std::string& path, int& nl, std::vector<uint64_t>& layer_exp,
+                                 uint64_t& total_other) {
+    GgufFile f(path);
+    const std::string a = f.get_str("general.architecture");
+    nl = (int)f.get_int(a + ".block_count", 0) - (int)f.get_int(a + ".nextn_predict_layers", 0);
+    layer_exp.assign(std::max(0, nl), 0);
+    total_other = 0;
+    for (const auto& t : f.tensors) {
+      if (t.name == "per_layer_token_embd.weight" || t.name == "token_embd.weight") continue;
+      if (t.name.compare(0, 4, "blk.") == 0) {
+        const int l = atoi(t.name.c_str() + 4);
+        if (l >= nl) continue;
+        if (l >= 0 && t.name.find("_exps.weight") != std::string::npos) {
+          layer_exp[(size_t)l] += t.nbytes;
+          continue;
+        }
+      }
+      total_other += t.nbytes;
+    }
+  }
   // the GPUs opened (the runtime started first): before stage engines or their memory probes
   static void open(int n) {
     ClRt rt;
@@ -115,10 +220,36 @@ class PpEngine {
     open(n);
     const std::vector<double> auto_s = shares.empty() && !sim() ? auto_shares(n) : std::vector<double>{};
     const bool is_auto = !auto_s.empty();
-    const std::vector<int> c = cut(path, n, is_auto ? auto_s : shares);
+    std::vector<int> c;
+    std::vector<uint64_t> asym_lexp;
+    std::vector<double> asym_vcap;
+    bool used_asym = false;
+    if (asym_on() && shares.empty() && !sim() && !ClRt::gpu_link_gbps().empty()) {
+      const double GiB = 1073741824.0;
+      int nl_m = 0;
+      uint64_t total_other = 0;
+      inspect_moe_layers(path, nl_m, asym_lexp, total_other);
+      asym_vcap.assign(n, 0.0);
+      static const double env_xc_gb = getenv("ARC_XCACHE_GB") ? atof(getenv("ARC_XCACHE_GB")) : 0.0;
+      const double fixed_xc = o.expert_cache_gb > 0 ? o.expert_cache_gb : (env_xc_gb > 0.0 ? env_xc_gb : 0.0);
+      for (int g = 0; g < n; ++g) {
+        if (fixed_xc > 0.0) {
+          asym_vcap[(size_t)g] = fixed_xc * GiB;
+        } else if (is_auto) {
+          asym_vcap[(size_t)g] = std::max(0.0, (auto_s[(size_t)g] - 0.5) * GiB - (double)total_other / n - 2.5 * GiB);
+        }
+      }
+      c = asym_cut_layers(asym_lexp, n, asym_vcap, ClRt::gpu_link_gbps());
+      used_asym = !c.empty();
+    }
+    if (!used_asym) c = cut(path, n, is_auto ? auto_s : shares);
     zlog::eprintf("inferzero: %d GPUs by layers%s:", n, sim() ? " (ARC_TP_SIM: all on GPU 0)" : "");
     for (int r = 0; r < n; ++r) zlog::eprintf(" GPU %d layers %d-%d", gpu_of(r, n), c[r], c[r + 1] - 1);
-    if (is_auto) {
+    if (used_asym) {
+      zlog::eprintf(" (ARC_PP_ASYM=1: link-aware");
+      for (int g = 0; g < n; ++g) zlog::eprintf("%s%.1f", g ? "/" : " ", ClRt::gpu_link_gbps()[(size_t)g]);
+      zlog::eprintf(" GB/s)");
+    } else if (is_auto) {
       zlog::eprintf(" (auto VRAM");
       for (int g = 0; g < n; ++g) zlog::eprintf("%s%.1f", g ? "/" : " ", auto_s[g]);
       zlog::eprintf(" GiB)");
@@ -151,8 +282,10 @@ class PpEngine {
         win = true;
       }
       const int nl = std::max(1, c[n] - c[0]);
+      const std::vector<double> rsh = used_asym ? asym_ram_shares(asym_lexp, c, n, asym_vcap) : std::vector<double>{};
       for (int r = 0; r < n; ++r) {
-        const double part = total * (double)(c[r + 1] - c[r]) / nl;
+        const double share = !rsh.empty() ? rsh[(size_t)r] : (double)(c[r + 1] - c[r]) / nl;
+        const double part = total * share;
         ram_gb[r] = (win ? part : std::min(32 * GiB, part)) / GiB;
       }
     }

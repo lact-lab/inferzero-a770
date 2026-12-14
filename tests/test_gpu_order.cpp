@@ -66,6 +66,17 @@ int main() {
   }
   // a key that is a prefix of another's is not taken for it
   CHECK(!gpuorder::load(file, "26.40.40196.15;0000:1a:00.0/e212", 1, o));
+  // note loading & host-link bandwidth parsing
+  std::string note;
+  const std::string k4 = gpuorder::key("26.42.0", {b50[0], b50[1]});
+  const std::string n2 = "GPU 0 0000:1a:00.0/56a0: host -> 1.8, -> host 2.1 GB/s; "
+                         "GPU 1 0000:3d:00.0/56a0: host -> 16.5, -> host 16.1 GB/s";
+  CHECK(gpuorder::save(file, k4, V{1, 0}, n2));
+  CHECK(gpuorder::load(file, k4, 2, o, &note) && o == (V{1, 0}) && note == n2);
+  const auto bw2 = gpuorder::parse_note_gbps(note, 2);
+  CHECK(bw2.size() == 2 && bw2[0] > 1.79 && bw2[0] < 1.81 && bw2[1] > 16.09 && bw2[1] < 16.11);
+  CHECK(gpuorder::parse_note_gbps(note, 3).empty());
+  CHECK(gpuorder::parse_note_gbps("GPU 0 x: bad", 1).empty());
   std::error_code ec;
   fs::remove_all(dir, ec);
   if (fails) { printf("%d failed\n", fails); return 1; }
