@@ -13,6 +13,8 @@
   // GPU 0" was 0.0 there and gave 49.1
   uint64_t xram_known_mapped() const {
     const uint64_t chunk = (uint64_t)std::max(opt.chunk > 0 ? opt.chunk : 8192, opt.min_chunk);
+    if (opt.pp_size > 1 && !tp_on())
+      return (uint64_t)opt.pp_size * ((xc_ ? xc_->stage_bytes : 0) + (64ull << 20));
     return xram::known_mapped(opt.tp_size, tp_on(), xc_ ? xc_->stage_bytes : 0, chunk, (uint64_t)hp.n_embd);
   }
   void open_experts() {
@@ -76,12 +78,12 @@
       //  automatic size keeps its own margins. A split model: that over its GPUs. A layer split's stage share is the
       //  engine's own (expert_ram_auto), sized from its budget)
       if (!opt.expert_ram_auto) {
-        const int N = tp_on() ? std::max(1, opt.tp_size) : 1;
+        const int N = tp_on() ? std::max(1, opt.tp_size) : std::max(1, opt.pp_size);
         // (less the prompt checkpoints' RAM, every GPU's part: opt.ckpt_gb)
         const uint64_t avail = plat::ram_available(), floor = (2ull << 30) + ckpt_rsv * (uint64_t)N;
         const uint64_t cap = (avail > floor ? avail - floor : 0) / N;
         if (avail > 0 && ram > cap) {
-          if (!tp_on() || opt.tp_rank == 0)
+          if ((!tp_on() || opt.tp_rank == 0) && (opt.pp_size <= 1 || opt.pp_begin <= 0))
             zlog::eprintf("inferzero: --expert-ram-gb / ARC_XRAM_GB %.1f GiB%s asked, %.1f GiB used: the RAM free at "
                           "load (%.1f GiB) less 2 GiB for the system; close programs to free RAM for the asked size "
                           "(#133)\n",
@@ -162,13 +164,18 @@
     //  memory, #100), so a hand-set size past it warns at the size that failed there, 48 GiB a GPU; one GPU: once)
     if (!zrt::integrated() && ram > 0 && !tp_sized) {
       uint64_t nb = 0, nu = 0;
+      const bool pp_shared = opt.pp_size > 1 && !zrt::D().zctx;
+      const bool shared_split = tp_on() || pp_shared;
+      const int N_split = tp_on() ? std::max(1, opt.tp_size) : (pp_shared ? opt.pp_size : 1);
       // (a budget read as 0: not known, no cap from it)
-      const bool say = !tp_on() || opt.tp_rank == 0;  // (a split model: GPU 0 says the hand-set cap for all)
+      // (a split model: GPU 0 says the hand-set cap for all)
+      const bool say = (!tp_on() || opt.tp_rank == 0) && (opt.pp_size <= 1 || opt.pp_begin <= 0);
       const double asked = ram_gb > 0 ? ram_gb : ram / 1073741824.0;  // (the size given, before the file's size clipped it)
       if (zrt::video_budget(nb, nu, true) && nb > 0) {
         // (one GPU: the budget less what is mapped and the margin; a split: budget / N less what the split maps and the
         //  margin, / N; zero/xram_plan.h room, as the automatic size above)
-        const uint64_t room = xram::room(nb, nu, xram_known_mapped(), opt.tp_size, tp_on()).per_gpu;
+        const xram::Room rm = xram::room(nb, nu, xram_known_mapped(), N_split, shared_split);
+        const uint64_t room = pp_shared && opt.expert_ram_auto ? rm.total : rm.per_gpu;
         char b[200];
         // (an automatic size: the engine's own, or a layer split's stage share (opt.expert_ram_auto); a size the user
         //  set is capped in the branch after this one, with its own line. A stage's share was taken for a hand-set one: no cap, and a warning naming
@@ -190,12 +197,11 @@
                           nb / 1073741824.0, nu / 1073741824.0);
           ram = room;
         }
-      } else if (tp_on() && ram_gb > 0 && !opt.expert_ram_auto) {
+      } else if (shared_split && ram_gb > 0 && !opt.expert_ram_auto) {
         // (Linux, a split model: no budget is known, so a hand-set size keeps the automatic size's caps, 32 GiB a GPU
         //  and 128 in all, until a Linux run measures the limit; the only measured big-tier failure, on Windows, hung
         //  the machine)
-        const int N = std::max(1, opt.tp_size);
-        const uint64_t cap = std::min<uint64_t>(32ull << 30, (128ull << 30) / N);
+        const uint64_t cap = std::min<uint64_t>(32ull << 30, (128ull << 30) / (uint64_t)N_split);
         if (ram > cap) {
           if (say)
             zlog::eprintf("inferzero: --expert-ram-gb / ARC_XRAM_GB %.1f GiB a GPU asked, %.1f GiB used: the cap while the "
@@ -211,9 +217,11 @@
       // refused and the tier stays the size it reached, one line saying so. The tier fills during the run, so a size
       // set too big (by the estimate above, or by hand) costs speed, not a crash: manoreken2's 4 B60s ran out of memory
       // or hung at 204.5-205.5 GiB mapped with the tier at 49.1 GiB a GPU. Linux: no budget known, no guard
-      const int Ng = tp_on() ? std::max(1, opt.tp_size) : 1;
+      const bool pp_shared = opt.pp_size > 1 && !zrt::D().zctx;
+      const int Ng = tp_on() ? std::max(1, opt.tp_size) : (pp_shared ? opt.pp_size : 1);
       auto pinned = std::make_shared<std::atomic<uint64_t>>(0);
-      const int rank = tp_on() ? opt.tp_rank : -1;  // (a split: each GPU's tier stops on its own, its line names it)
+      // (a split: each GPU's tier stops on its own, its line names it)
+      const int rank = tp_on() ? opt.tp_rank : (opt.pp_size > 1 ? zrt::D().index : -1);
       // (the decision itself: zero/xram_plan.h may_take, tested on the host, tests/test_xram_plan.cpp)
       xc_->st.ram_alloc = [zc = xc_->zc, Ng, rank, pinned, said = std::make_shared<std::atomic<bool>>(false)](size_t n) -> char* {
         // (the check and the allocation one step for the whole process: a split's GPUs fill their tiers on threads of
