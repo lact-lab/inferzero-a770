@@ -90,7 +90,7 @@ $rules = @(
   @('^(MOE_|TP_RG_GU|G4_RG_GU|G4_RTILE|NVFP4_FOLD)', 'the experts', 'yes'),
   @('^XHOST', 'the expert cache and its file', 'no'),
   @('^(XCACHE_GB|XRAM_|XBUF|XBUILD_|XCOPY|XPF_MIN|XPLACE|XSTAGE|XTMP_DAYS|XWARM|XLIST_SYNC|ZERO_NO_STREAM|XSPLIT|XALL|XCPU|XDEEP_MIN|XTIER_|XPREDICT)', 'the expert cache and its file', 'no'),
-  @('^(TP_|GPU_ORDER)', 'multi-GPU', 'no'),
+  @('^(TP_|PP_|GPU_ORDER)', 'multi-GPU', 'no'),
   @('^(DIST_KEEP)', 'packaging and setup', 'no'),
   @('^(COPY_|DFL_|DSP_|MTP_|SELFTEST_DRAFT)', 'drafting', 'no'),
   @('^(NPU)', 'the NPU', 'yes'),
@@ -170,6 +170,8 @@ $overrides = @{
   DRIVER_RESERVE_GB = $useropt; HOST_KEEP_GB = $useropt; XRAM_GB = $useropt; NO_BATCH = $useropt
   TOOL_CONSTRAINT = $useropt; TOOL_PREFIX = $useropt; VCVARS = $useropt; GPU_ORDER = $useropt
   TP_DEVSYNC = "stays: a user option (docs/multi-gpu.md describes it)"
+  PP_XRAM = ("opt-in (--split layer): per-GPU 1-device Level Zero contexts for 1x WDDM non-local mapping " +
+    "and full RAM tier budget")
 }
 # (item 7's opt-in forms: each branch's own switches, decided with its check, bit for bit or KL against f32)
 $item7 = "decide in item 7: an opt-in form, kept or deleted with its check"

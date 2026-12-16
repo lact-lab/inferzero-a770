@@ -142,6 +142,26 @@ int main() {
     CHECK(r2.total >= gib(14.5) && r2.total <= gib(15.6));
     CHECK(!may_take(b, gib(21.0), 2, true, gib(1)));
   }
+  // 2x A770 on 64 GB RAM (--split layer with isolated 1-GPU contexts, ARC_PP_XRAM=1)
+  {
+    const uint64_t avail = gib(54.0), b = gib(47.18), known = 2ull * (512ull << 20);
+    const uint64_t acap = avail_tier_cap(avail, known);
+    CHECK(acap >= gib(36.9) && acap <= gib(37.1));
+    const Room r_iso = pp_room(b, 0, known, 1);
+    CHECK(r_iso.total >= gib(42.0) && r_iso.total <= gib(42.3));
+    const Room r_shared = pp_room(b, 0, known, 2);
+    CHECK(r_shared.total >= gib(14.5) && r_shared.total <= gib(15.6));
+    uint64_t sum_use = gib(1.0);
+    int pieces1 = 0;
+    while (may_take_sum(b, sum_use, 1, gib(1)) && pieces1 < 200) sum_use += gib(1), ++pieces1;
+    CHECK(sum_use <= gib(43.2));
+    CHECK(!may_take_sum(b, sum_use, 1, gib(1)));
+    uint64_t sum_use2 = gib(2.0);
+    int pieces2 = 0;
+    while (may_take_sum(b, sum_use2, 2, gib(1)) && pieces2 < 200) sum_use2 += gib(2), ++pieces2;
+    CHECK(sum_use2 <= gib(43.2));
+    CHECK(!may_take_sum(b, sum_use2, 2, gib(1)));
+  }
   if (fails) { printf("%d FAILED\n", fails); return 1; }
   printf("ALL OK\n");
   return 0;

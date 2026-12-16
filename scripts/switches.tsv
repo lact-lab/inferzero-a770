@@ -327,6 +327,7 @@ ARC_OUTCH	the prompt GEMMs	no	docs	opt-in (accuracy only, at a cost; the 27B's K
 ARC_PACK_CHECK	tests	no	docs	stays: the failsafe
 ARC_PLE_CHECK	tests	no	docs	stays hidden: test / log / profile
 ARC_PP_MARKS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
+ARC_PP_XRAM	multi-GPU	no	docs	opt-in (--split layer): per-GPU 1-device Level Zero contexts for 1x WDDM non-local mapping and full RAM tier budget
 ARC_PROF	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic
 ARC_PROF_GVTYPE	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile
 ARC_PROF_LAYERS	logs, profiles and the KL tools	no	docs	stays hidden: test / log / profile

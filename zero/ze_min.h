@@ -165,6 +165,9 @@ ZE_FUNCS(ZE_DECL)
 //  zero/mgpu/engine_tp.h TpEngine::choose_sums)
 typedef ze_result_t(__stdcall* PFN_zeDeviceCanAccessPeer)(ze_device_handle_t, ze_device_handle_t, uint8_t*);
 inline PFN_zeDeviceCanAccessPeer zeDeviceCanAccessPeer = nullptr;
+typedef ze_result_t(__stdcall* PFN_zeContextCreateEx)(ze_driver_handle_t, const ze_context_desc_t*, uint32_t,
+                                                      ze_device_handle_t*, ze_context_handle_t*);
+inline PFN_zeContextCreateEx zeContextCreateEx = nullptr;
 // (optional too: the direct sums' reader makes another GPU's copies into its memory visible to its kernels)
 typedef ze_result_t(__stdcall* PFN_zeCommandListAppendMemoryRangesBarrier)(ze_command_list_handle_t, uint32_t, const size_t*,
                                                                            const void**, ze_event_handle_t, uint32_t,
@@ -293,6 +296,7 @@ inline bool ze_load() {
   ZE_FUNCS(ZE_LOAD)
 #undef ZE_LOAD
   zeDeviceCanAccessPeer = (PFN_zeDeviceCanAccessPeer)plat::dl_sym(m, "zeDeviceCanAccessPeer");
+  zeContextCreateEx = (PFN_zeContextCreateEx)plat::dl_sym(m, "zeContextCreateEx");
   zeCommandListAppendMemoryRangesBarrier =
       (PFN_zeCommandListAppendMemoryRangesBarrier)plat::dl_sym(m, "zeCommandListAppendMemoryRangesBarrier");
   zeDevicePciGetPropertiesExt = (PFN_zeDevicePciGetPropertiesExt)plat::dl_sym(m, "zeDevicePciGetPropertiesExt");

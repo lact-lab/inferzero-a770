@@ -77,4 +77,51 @@ void* guarded_alloc(Read read, Alloc alloc, int n_gpus, bool split, uint64_t pie
   return alloc(piece);
 }
 
+// Physical RAM ceiling for one shared host budget (1 GPU, or all stages of an isolated-context layer split): the free
+// RAM beyond 16 GiB (+ extra_keep for staging / host weights), or half the free RAM leaving 4 GiB + extra_keep.
+inline uint64_t avail_tier_cap(uint64_t avail, uint64_t extra_keep = 0) {
+  const uint64_t keep = 16 * kGiB + extra_keep, low = 4 * kGiB + extra_keep;
+  const uint64_t r_big = avail > keep ? avail - keep : 0;
+  const uint64_t r_half = avail > low ? std::min(avail / 2, avail - low) : 0;
+  return std::max(r_big, r_half);
+}
+
+// WDDM non-local room for a layer split's combined RAM tiers across all stages, given sum_in_use across all discrete
+// Intel adapters and the empirical host-USM residency multiplier `mult` (1 with per-GPU zeContextCreateEx, N shared).
+inline Room pp_room(uint64_t budget, uint64_t sum_in_use, uint64_t known_outside, int mult) {
+  Room r;
+  if (budget == 0) return r;
+  const uint64_t M = (uint64_t)std::max(1, mult);
+  r.top = budget;
+  r.used = std::max(sum_in_use, known_outside * M);
+  r.margin = M > 1 ? std::max<uint64_t>(8 * kGiB * M, budget / 20) : std::max<uint64_t>(4 * kGiB, budget / 20);
+  const uint64_t avail_wddm = r.top > r.used + r.margin ? r.top - r.used - r.margin : 0;
+  r.total = avail_wddm / M;
+  r.per_gpu = r.total;
+  return r;
+}
+
+// Runtime guard against the summed non-local usage across all discrete Intel adapters: allocating `piece` more host
+// USM adds `mult * piece` to the system-wide WDDM non-local commit.
+inline bool may_take_sum(uint64_t budget, uint64_t sum_in_use, int mult, uint64_t piece) {
+  if (budget == 0) return true;
+  const uint64_t M = (uint64_t)std::max(1, mult);
+  const uint64_t gm = guard_margin(budget / M) * M;
+  return sum_in_use + M * piece + gm <= budget;
+}
+
+template <typename Read, typename Alloc>
+void* guarded_alloc_sum(Read read, Alloc alloc, int mult, uint64_t piece, bool* stopped = nullptr,
+                        uint64_t* budget_out = nullptr, uint64_t* sum_use_out = nullptr) {
+  std::lock_guard<std::mutex> lock(take_mutex());
+  uint64_t budget = 0, sum_use = 0;
+  if (read(budget, sum_use) && !may_take_sum(budget, sum_use, mult, piece)) {
+    if (stopped) *stopped = true;
+    if (budget_out) *budget_out = budget;
+    if (sum_use_out) *sum_use_out = sum_use;
+    return nullptr;
+  }
+  return alloc(piece);
+}
+
 }  // namespace xram
