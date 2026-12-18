@@ -551,6 +551,15 @@
                       (opt.pp_size > 1 ? ".layers" + std::to_string(std::max(0, opt.pp_begin)) + "-" + std::to_string(opt.pp_end) : std::string()) +
                       ".lru";
     fit_tier_to_complement();
+    if (XCache::xhost_mode() == 2 && (!tp_on() || opt.tp_rank == 0)) {
+      if (xc_->xhost_hyb())
+        zlog::eprintf("inferzero: ARC_XHOST=2: hybrid RAM-tier zero-copy reads active in complement mode\n");
+      else if (!xc_->st.ram_capacity())
+        zlog::eprintf("inferzero: warning: ARC_XHOST=2 ignored: no RAM tier available\n");
+      else
+        zlog::eprintf("inferzero: warning: ARC_XHOST=2 ignored: complement mode is off "
+                      "(use ARC_XHOST=1 when the RAM tier holds every expert)\n");
+    }
     xbuf_auto();  // (the expert file through the OS file cache where the cache and the tier cannot hold every expert)
     if (!getenv("ARC_XWARM") || atoi(getenv("ARC_XWARM")) != 0) {
       // (each GPU of a split checks the free RAM for itself, so the others' next 1 GiB pieces are left free too)
@@ -1014,7 +1023,8 @@
       std::vector<int> tl(1 + 3 * (size_t)max_t);
       CL_CHECK(clEnqueueReadBuffer(cl_.queue, mtiles_, CL_TRUE, 0, tl.size() * 4, tl.data(), 0, nullptr, nullptr));
       const uint64_t* xa = xc_->xaddr + (size_t)L.il * hp.n_expert;
-      auto valid = [&](uint64_t a) {
+      auto valid = [&](int e, uint64_t a) {
+        if (xc_->xhost_hyb() && e >= 0 && e < hp.n_expert && a == (uint64_t)xc_->st.ram_src(L.il, e)) return true;
         for (auto& P : xc_->pools)
           for (size_t c = 0; c < P.chunks.size(); ++c) {
             const uint64_t b = (uint64_t)P.chunks[c];
@@ -1025,7 +1035,7 @@
       if (tl[0] < 0 || tl[0] > max_t) zlog::eprintf("XCHECK layer %d T %d: tile count %d\n", L.il, T, tl[0]);
       for (int t = 0; t < std::min(tl[0], max_t); ++t) {
         const int e = tl[1 + 3 * t];
-        if (e < 0 || e >= hp.n_expert || !valid(xa[e])) {
+        if (e < 0 || e >= hp.n_expert || !valid(e, xa[e])) {
           zlog::eprintf("XCHECK layer %d T %d tile %d/%d: expert %d address %llx not in the cache\n", L.il, T, t, tl[0], e,
                   e >= 0 && e < hp.n_expert ? (unsigned long long)xa[e] : 0ull);
           fflush(stderr);
@@ -1034,7 +1044,10 @@
       }
       if (gemm)
         for (int e = 0; e < hp.n_expert; ++e)
-          if (!valid(xa[e])) { zlog::eprintf("XCHECK layer %d gemm: expert %d address invalid\n", L.il, e); _Exit(3); }
+          if (!valid(e, xa[e])) {
+            zlog::eprintf("XCHECK layer %d gemm: expert %d address invalid\n", L.il, e);
+            _Exit(3);
+          }
     }
     // prompt chunks use nearly every expert (128 tokens: ~98 %): read the next layer's missing ones while the GPU
     // works on this one (not across the chunk's end: the next chunk's layer 0 has this layer's parity at times)

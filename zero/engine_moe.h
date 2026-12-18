@@ -428,10 +428,12 @@
         bool cpu = false;
         for (const auto& m : xmiss) cpu = cpu || m.first == e;
         const int s = xc_->where[r0 + e];
-        if (!cpu && (s < 0 || xc_->xaddr[r0 + e] != (uint64_t)xc_->pools[xc_->pool_of[L.il]].addr[s]))
+        const void* rm = s < 0 && xc_->xhost_hyb() ? xc_->st.ram_src(L.il, e) : nullptr;
+        const uint64_t want = s >= 0 ? (uint64_t)xc_->pools[xc_->pool_of[L.il]].addr[s] : (uint64_t)rm;
+        if (!cpu && ((s < 0 && !rm) || xc_->xaddr[r0 + e] != want))
           throw std::runtime_error("ARC_CHECK_ROUTES: layer " + std::to_string(L.il) + ", token " +
                                    std::to_string(j / NU) + " at position " + std::to_string(pos) + ": expert " +
-                                   std::to_string(e) + (s < 0 ? " not resident" : " with a stale table entry") +
+                                   std::to_string(e) + (s < 0 && !rm ? " not resident" : " with a stale table entry") +
                                    " before its kernels");
       }
     }

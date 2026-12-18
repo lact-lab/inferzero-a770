@@ -391,6 +391,49 @@ int main() {
     CHECK(run(20 * B, 0, -1) == 0);
     CHECK(run(20 * B, 99, 1) == 3);
   }
+  // 11. zero-copy hold in complement mode (ARC_XHOST=2): records kept published in the RAM tier while read directly
+  //     by the GPU never overlap with subsequent comp_new/give_back operations, and free cleanly when unhooked later
+  {
+    const uint64_t A = 337 * KB4, B = 369 * KB4;
+    ExpertStore st;
+    st.n_expert = 8;
+    st.layers.resize(2);
+    st.layers[0].rec = A, st.layers[1].rec = B;
+    int pieces = 0;
+    st.ram_alloc = [&](size_t n) { return fake((uint64_t)pieces++ * n * 2); };
+    st.ram_free = [](char*) {};
+    st.set_ram(8 * B);
+    st.set_complement(true);
+    std::vector<std::pair<int, char*>> got;
+    st.comp_fill({0, 8, 1, 9}, 4, [](std::vector<ExpertStore::Req>&) {}, [](uint64_t) { return true; }, got);
+    for (const auto& kv : got) CHECK(st.publish(kv.first / 8, kv.first % 8, kv.second));
+    const void* hold0 = st.ram_src(0, 0);
+    const void* hold1 = st.ram_src(1, 0);
+    CHECK(hold0 && hold1);
+    char* c2 = st.comp_new(B);
+    char* c3 = st.comp_new(A);
+    CHECK(c2 && c3 && st.publish(1, 2, c2) && st.publish(0, 2, c3));
+    if (char* u = st.unhook(0, 1)) st.give_back(A, u);
+    char* c4 = st.comp_new(B);
+    CHECK(c4 && st.publish(1, 3, c4));
+    auto no_overlap = [&](const void* a, uint64_t sa, const void* bb, uint64_t sb) {
+      const uintptr_t pa = (uintptr_t)a, pb = (uintptr_t)bb;
+      return pa + sa <= pb || pb + sb <= pa;
+    };
+    const uint64_t tA = st.tier_bytes(A), tB = st.tier_bytes(B);
+    CHECK(no_overlap(hold0, tA, c2, tB) && no_overlap(hold0, tA, c3, tA) && no_overlap(hold0, tA, c4, tB));
+    CHECK(no_overlap(hold1, tB, c2, tB) && no_overlap(hold1, tB, c3, tA) && no_overlap(hold1, tB, c4, tB));
+    CHECK(st.ram_src(0, 0) == hold0 && st.ram_src(1, 0) == hold1);
+    if (char* u = st.unhook(0, 0)) st.give_back(A, u);
+    if (char* u = st.unhook(1, 0)) st.give_back(B, u);
+    if (char* u = st.unhook(1, 1)) st.give_back(B, u);
+    if (char* u = st.unhook(1, 2)) st.give_back(B, u);
+    if (char* u = st.unhook(0, 2)) st.give_back(A, u);
+    if (char* u = st.unhook(1, 3)) st.give_back(B, u);
+    size_t freed = 0;
+    while (st.comp_new(B)) ++freed;
+    CHECK(freed == 8);
+  }
   printf("%d cases, %d failed\n", cases, fails);
   if (fails == 0) printf("ALL OK\n");
   return fails ? 1 : 0;

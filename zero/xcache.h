@@ -327,14 +327,18 @@ struct XCache {
   // takes slots away (a launch that ran out of memory), so the engine checks it at each layer, not only at the token's
   // start. The layers that skip ensure() leave the LRU order as it was; with every expert cached it is never used.
   bool all_in_ok = false;
-  static bool xhost_env() {
-    static const bool v = getenv("ARC_XHOST") && atoi(getenv("ARC_XHOST")) != 0;
+  static int xhost_mode() {
+    static const int v = getenv("ARC_XHOST") ? atoi(getenv("ARC_XHOST")) : 0;
     return v;
   }
+  static bool xhost_env() { return xhost_mode() == 1; }
   // (never in complement mode, 2026-12-18: the tier is then smaller than the experts, its records come and go with the
   //  cache, and one the load read in at its own size was given back at the slot's (ExpertStore::tier_bytes), over its
   //  neighbour. The load says so, zero/engine_stream.h)
   bool xhost() const { return xhost_env() && !comp(); }
+  // (ARC_XHOST=2: hybrid zero-copy in complement mode; 1st RAM-tier hit reads over PCIe, 2nd promotes to VRAM)
+  bool xhost_hyb() const { return xhost_mode() == 2 && comp() && st.ram_capacity() > 0; }
+  std::vector<uint8_t> ram_seen_;
   // (ARC_XHOST: layer l's experts ids[0..n) used by the token before, its routing read without a wait: the cached
   //  ones to the LRU front, the others copied into slots in the background (fill: from the tier, every expert there))
   void xhost_note(int l, const int* ids, size_t n) {
@@ -474,6 +478,7 @@ struct XCache {
     pool_of.assign(NL, -1);
     where.assign((size_t)NL * NE, -1);
     fresh_.assign((size_t)NL * NE, 0);
+    ram_seen_.assign((size_t)NL * NE, 0);
     seg.in.assign((size_t)NL * NE, 0);
     // (+ one row: an expert id of NE, which the routing kernel leaves when a row's logits are NaN, reads the next
     // row's entry; every entry always holds a valid address, see set_cache)
@@ -1092,6 +1097,7 @@ struct XCache {
   void comp_reset() {
     tc_live_ = false;
     tc_dem_.clear(), tc_free_.clear(), pf_dem_.clear(), pf_hits_.clear(), tq_.clear();
+    ram_seen_.assign(ram_seen_.size(), 0);
   }
   // ensure's demotions and freed records settled: the host waits for the compute list to pass them (it has, nearly
   // always: they were queued before the layers that came since), then they enter the tier / become free
@@ -1133,7 +1139,9 @@ struct XCache {
   }
   void tier_publish(int l, int e, char* rec) {
     if (!st.publish(l, e, rec)) return;
-    tq_.push_back({l * NE + e, rec});
+    const size_t key = (size_t)l * NE + e;
+    if (key < ram_seen_.size()) ram_seen_[key] = 0;
+    tq_.push_back({(int)key, rec});
     if (tq_.size() > 2 * (size_t)NL * NE)  // (stale entries swept now and then: the list stays near the tier's size)
       for (auto it = tq_.begin(); it != tq_.end();)
         it = st.ram_src(it->first / NE, it->first % NE) == it->second ? std::next(it) : tq_.erase(it);
@@ -1604,12 +1612,32 @@ struct XCache {
     // takes every new expert to the front then loses the next layers' experts each time (Qwen3.6 35B, 97 % cached:
     // 7637 records read for a 9000-token prompt instead of 846). The same for what a layer-major segment brought in,
     // until it ends: SegmentOrder
+    const bool xh_hyb = !prompt && !dummy_rest && xhost_hyb();
+    if (xh_hyb) settle_imm();
     for (size_t i = 0; i < n; ++i) {
       const int e = ids[i];
       if (!mine(e) || seen[e]) continue;
       seen[e] = 1;
       const int s = where[(size_t)l * NE + e];
-      if (s < 0) { miss.push_back(e); continue; }
+      if (s < 0) {
+        if (xh_hyb) {
+          const size_t key = (size_t)l * NE + e;
+          if (!fill_busy(key)) {
+            if (const void* rm = st.ram_src(l, e)) {
+              if (!ram_seen_[key]) {
+                ram_seen_[key] = 1;
+                ++misses;
+                ++st.ram_hits;
+                xa[e] = (uint64_t)rm;
+                continue;
+              }
+              ram_seen_[key] = 0;
+            }
+          }
+        }
+        miss.push_back(e);
+        continue;
+      }
       if (prompt) ++p_hits; else ++hits;
       uint8_t& fr = fresh_[(size_t)l * NE + e];
       unlink(P, s);
