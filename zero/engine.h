@@ -756,6 +756,7 @@ __kernel void probe(__global const float* x, int iters, __global float* out) {
     if (d.batch_gpu <= 0 || gemm_kind() != gemm::Kind::XeHPG || !zrt::kmd_xe(d.dev)) return;
     const bool moe = hp.moe || hp.n_expert > 0;
     d.batch_def = moe ? 0 : d.batch_gpu;
+    zrt::sync_cl_order(d);
     if (zrt::batch_env() >= 0 || d.batch_said == d.batch_def) return;
     d.batch_said = d.batch_def;
     zlog::eprintf("inferzero: Alchemist on xe, a %s model: kernels %s (ARC_BATCH=%s to change it)\n",

@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <source_location>
@@ -221,6 +222,7 @@ struct Dev {
   std::vector<RecList> rec_pool;
   int rec_next = 0, rec_cur = 0, rec_n = 0, rec_cap = 0;
   ze_command_list_handle_t rec = nullptr;
+  bool cl_unordered = false;  // (true only when d.cl was created without the in-order flag, i.e. ARC_BATCH=0)
   // (this GPU's own ARC_BATCH default, from its own kind: tiered placement P0, 2026-11-20; -1 until known)
   int batch_def = -1;
   int batch_gpu = -1;  // (batch_def as the GPU's kind set it, before a model's choice: Engine::init, #194)
@@ -481,22 +483,20 @@ inline int batch_env() {
   static const int n = getenv("ARC_BATCH") ? std::max(0, std::min(4096, atoi(getenv("ARC_BATCH")))) : -1;
   return n;
 }
-// ARC_ZE_UNORDERED=1 (off by default, 2026-12-14, #125): the immediate lists are made without the in-order flag, and
-// every command gets a barrier in front of it, so the order is the same as with the flag; only inside a LaunchGroup
-// (below) do the launches after the group's first one go without it. ARC_BATCH's recorded lists are off with it: a
-// recorded list is appended in flush() without that barrier
+// ARC_ZE_UNORDERED=1 (off by default, 2026-12-14, #125): when ARC_BATCH is off, the immediate list (d.cl) is made
+// without the in-order flag and every command gets a barrier in front of it; when ARC_BATCH is on, d.cl stays
+// in-order (avoiding WDDM immediate-list barrier cost) and the recorded lists are unordered with barriers between
+// commands and a trailing barrier in flush(). Only inside a LaunchGroup (below) do launches after the first omit it
 inline bool unordered() {
   static const bool u = [] {
     const bool on = getenv("ARC_ZE_UNORDERED") && atoi(getenv("ARC_ZE_UNORDERED")) != 0;
     if (on)
-      zlog::eprintf("inferzero: ARC_ZE_UNORDERED=1: lists without the in-order flag, launch groups side by side; "
-                    "ARC_BATCH off\n");
+      zlog::eprintf("inferzero: ARC_ZE_UNORDERED=1: unordered kernel lists, launch groups side by side\n");
     return on;
   }();
   return u;
 }
 inline int batch_max(const Dev& d) {
-  if (unordered()) return 0;
   return batch_env() >= 0 ? batch_env() : std::max(0, d.batch_def);
 }
 inline int batch_max();
@@ -625,6 +625,9 @@ inline BatchAppend batch_append_for(const Dev& d) {
 }
 inline bool batching(const Dev& d) { return batch_max(d) > 0 && (batch_fns(), batch_append_for(d) != nullptr); }
 inline bool batching() { return batching(D()); }
+inline bool unordered();
+inline bool grouping();
+inline thread_local bool grp_first = false;
 // the list being recorded appended to d's immediate list (no-op when none)
 inline void flush(Dev& d) {
   if (!d.rec) return;
@@ -632,11 +635,19 @@ inline void flush(Dev& d) {
   d.rec = nullptr;  // (before anything that could wait: an oom_hook that synchronizes comes back here)
   d.rec_n = 0;
   d.rec_cap = std::min(d.rec_cap * 2, batch_max(d));
+  if (unordered()) {
+    if (&d == &D() && grouping()) grp_first = true;
+    ZE_CHECK(zeCommandListAppendBarrier(l, nullptr, 0, nullptr));
+  }
   ZE_CHECK(batch_fns().close(l));
   Dev::RecList& r = d.rec_pool[d.rec_cur];
   const BatchAppend app = batch_append_for(d);  // (non-null: batching(d) let the recording start)
   const auto submit = [&] {
     const gpufail::DriverCall in;
+    if (d.cl_unordered) {
+      const ze_result_t b = zeCommandListAppendBarrier(d.cl, nullptr, 0, nullptr);
+      if (b != ZE_RESULT_SUCCESS) return b;
+    }
     return app(d.cl, 1, &l, r.done, 0, nullptr);
   };
   ze_result_t e = submit();
@@ -733,9 +744,9 @@ inline std::vector<WhySnap> why_snap() {
 }
 // A launch group (2026-12-14, #125): launches that only read inputs finished before the group and write buffers of
 // their own, named so by the caller (nothing works the dependencies out). With ARC_ZE_UNORDERED=1 the group's first
-// launch gets its barrier and the others none, so they run side by side; otherwise nothing changes. A command that
-// is not a kernel inside a group (a copy, fill, read, write, event or host wait: imm()) keeps its barrier, and the
-// launch after it gets one too. Groups are kept to one GPU: with several (a split model's shard threads append to
+// launch gets its barrier and the others none, so they run side by side (in both immediate and recorded lists);
+// otherwise nothing changes. A command that is not a kernel inside a group (imm()) keeps its barrier, and the launch
+// after it gets one too. Groups are kept to one GPU: with several (a split model's shard threads append to
 // their own lists from other threads) every launch keeps its barrier. Measured on Inkling 2 Mini's one-token
 // attention inputs: A770 45.91 -> 47.35 tok/s, Pro B60 55.40 -> 57.36 (ARC_BATCH=0 both sides; #125)
 //
@@ -753,11 +764,11 @@ struct GroupCheck {
   std::vector<std::pair<uint64_t, std::string>> out;  // (the earlier launches' other buffers, by kernel)
 };
 inline thread_local int grp_depth = 0;
-inline thread_local bool grp_first = false;
 inline thread_local GroupCheck* grp_chk = nullptr;
 inline bool grouping() { return grp_depth > 0 && devs.size() <= 1; }
 inline void order_barrier(Dev& d, bool kernel) {
-  if (!unordered()) return;
+  if (!kernel && &d == &D() && grouping()) grp_first = true;
+  if (!d.cl_unordered) return;
   if (kernel && grouping() && !grp_first) return;
   grp_first = grouping() && !kernel;  // (after a command that is not a kernel, the group's next launch waits too)
   ZE_CHECK(zeCommandListAppendBarrier(d.cl, nullptr, 0, nullptr));
@@ -767,20 +778,30 @@ inline void group_verify(GroupCheck& c);  // (the same at the end; stops the run
 struct LaunchGroup {
   GroupCheck chk;
   bool checking = false;
-  explicit LaunchGroup(std::initializer_list<cl_mem> in = {}) {
-    if (grp_depth++ == 0) {
-      grp_first = true;
+  int uncaught = 0;
+  explicit LaunchGroup(std::initializer_list<cl_mem> in = {}) : uncaught(std::uncaught_exceptions()) {
+    if (grp_depth == 0) {
       if (group_check() && devs.size() <= 1) {
         for (cl_mem m : in)
           if (m) chk.in.push_back((ZMem*)m);
-        group_snap(chk);
+        group_snap(chk);  // (before committing TLS state: a throw here leaves grp_depth == 0)
         grp_chk = &chk, checking = true;
       }
+      grp_first = true;
     }
+    ++grp_depth;
   }
   ~LaunchGroup() {
-    if (checking) group_verify(chk), grp_chk = nullptr;
-    --grp_depth;
+    const bool ok = std::uncaught_exceptions() == uncaught;
+    if (checking) {
+      grp_chk = nullptr;
+      if (ok) {
+        try { group_verify(chk); } catch (const std::exception& e) {
+          LOG_ERR("ARC_ZE_GROUP_CHECK: verify failed: %s\n", e.what());
+        }
+      }
+    }
+    if (--grp_depth == 0) grp_first = false;
   }
   LaunchGroup(const LaunchGroup&) = delete;
   LaunchGroup& operator=(const LaunchGroup&) = delete;
@@ -817,7 +838,8 @@ inline ze_command_list_handle_t rec_list(Dev& d) {
     ZE_CHECK(zeEventPoolCreate(ctx_of(d), &pd, 1, &d.dev, &pool));
     d.rec_pool.resize(kPool);
     for (int i = 0; i < kPool; ++i) {
-      BatchFns::ListDesc ld{0xfu /* ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC */, nullptr, ord, 8 /* in order */};
+      BatchFns::ListDesc ld{0xfu /* ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC */, nullptr, ord,
+                            unordered() ? 0u : 8u /* in order */};
       ZE_CHECK(batch_fns().create(ctx_of(d), d.dev, &ld, &d.rec_pool[i].l));
       ze_event_desc_t ed{ZE_STYPE_EVENT_DESC, nullptr, (uint32_t)i, 0x4 /* signal: host scope */, 0};
       ZE_CHECK(zeEventCreate(pool, &ed, &d.rec_pool[i].done));
@@ -983,6 +1005,28 @@ inline void sync() {
                          std::to_string(lim / 1000000000ull) + " s (the GPU hangs?)");
     }
   }
+}
+inline bool want_cl_unordered(const Dev& d) {
+  return unordered() && !(batch_max(d) > 0 && batch_append_for(d) != nullptr);
+}
+// keep d.cl's in-order / unordered flag in step with ARC_ZE_UNORDERED and batching (#125 / #194: e.g. Linux xe
+// switching an Alchemist card's batch_def between 0 for MoE and 64 for dense, or a driver without list append)
+inline void sync_cl_order(Dev& d) {
+  if (!d.cl) return;
+  const bool want = want_cl_unordered(d);
+  if (d.cl_unordered == want) return;
+  if (&d == &D()) {
+    sync();
+  } else {
+    flush(d);
+    wait_plain(d, [&d](uint64_t t) { return zeCommandListHostSynchronize(d.cl, t); }, "remaking the immediate list");
+  }
+  ZE_CHECK(zeCommandListDestroy(d.cl));
+  d.cl = nullptr;
+  d.cl_unordered = want;
+  ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, (uint32_t)d.q_ord, (uint32_t)d.q_idx,
+                             want ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
+  ZE_CHECK(zeCommandListCreateImmediate(ctx_of(d), d.dev, &qd, &d.cl));
 }
 // The same wait for an event or another list of this thread's GPU (a split model's pipelined sums, engine_tp.h):
 // with sync()'s limit and abort on a split model's thread, without them elsewhere
@@ -2243,8 +2287,18 @@ inline cl_int clEnqueueNDRangeKernel(cl_command_queue, cl_kernel k, cl_uint dim,
   static const bool batch_ok = !(getenv("ARC_ZE_SYNC_EACH") && atoi(getenv("ARC_ZE_SYNC_EACH")) != 0) && !getenv("ARC_FAKE_OOM");
   if (batch_ok && !sig && zrt::batching(zrt::D())) {
     zrt::Dev& d = zrt::D();
-    if (zeCommandListAppendLaunchKernel(zrt::rec_list(d), k->k, &gc, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS) {
-      if (++d.rec_n >= d.rec_cap) zrt::flush(d);
+    const bool u = zrt::unordered();
+    const bool par = u && zrt::grouping() && !zrt::grp_first;
+    if (u && d.rec && d.rec_n >= d.rec_cap && !par) zrt::flush(d);
+    ze_command_list_handle_t rl = zrt::rec_list(d);
+    bool ok = true;
+    if (u && d.rec_n > 0 && !par)
+      ok = zeCommandListAppendBarrier(rl, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS;
+    if (ok && zeCommandListAppendLaunchKernel(rl, k->k, &gc, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS) {
+      if (u && zrt::grouping()) zrt::grp_first = false;
+      ++d.rec_n;
+      if (!u && d.rec_n >= d.rec_cap) zrt::flush(d);
+      else if (u && d.rec_n >= d.rec_cap && !zrt::grouping()) zrt::flush(d);
       return CL_SUCCESS;
     }
     // (a recording that failed: what the list holds goes now, and this kernel through the immediate list below)
@@ -2440,7 +2494,10 @@ struct ClRt {
       //  batch_default_for, on Windows and Linux. Until 2026-11-21 (release .21.06) this line was Windows-only, so
       //  .21.05's Linux default reached only a split model's other GPUs: one A750 stayed unbatched, hakangit, #72)
       // (only from GPU 0's own engine: a layer split's stage on another kind reads its own sg8 here)
-      if (zrt::dev0.batch_def < 0 && zrt::D().dev == zrt::dev0.dev) zrt::dev0.batch_def = have0 ? zrt::batch_default_kind(p0.deviceId, (p0.flags & 1u) != 0, sg8) : 0;
+      if (zrt::dev0.batch_def < 0 && zrt::D().dev == zrt::dev0.dev) {
+        zrt::dev0.batch_def = have0 ? zrt::batch_default_kind(p0.deviceId, (p0.flags & 1u) != 0, sg8) : 0;
+        zrt::sync_cl_order(zrt::dev0);
+      }
     }
     {  // CL_DEVICE_EXTENSIONS: DPAS from OpenCL C (Engine::xmx_check decides whether it is used); ARC_NO_XMX=1: off
       std::string ext(16384, '\0');
@@ -2642,8 +2699,7 @@ struct ClRt {
     ze_context_desc_t cd{ZE_STYPE_CONTEXT_DESC, nullptr, 0};
     ZE_CHECK(zeContextCreate(drvh, &cd, &zrt::ctx));  // (every GPU of the driver: host memory they all reach)
     zrt::driver = drvh;
-    ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0,
-                               zrt::unordered() ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
+    ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, 0, 0, 2 /* in order */, 2 /* asynchronous */, 0};
     ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx, zrt::dev0.dev, &qd, &zrt::dev0.cl));
     ze_fail_hook = [] { zrt::print_memory(zlog::ERR); };  // (after a fatal error: E lines, kept at -lv 0)
     ze_pci_address(zrt::dev0.dev, zrt::dev0.pci, sizeof zrt::dev0.pci);
@@ -2872,7 +2928,8 @@ struct ClRt {
         if (d->integ < 0) d->integ = zeDeviceGetProperties(d->dev, &dp) == 0 && (dp.flags & 1u) ? 1 : 0;
       }
       // (its own ARC_BATCH default, P0; a simulated shard is GPU 0 again: GPU 0's)
-      d->batch_def = sim ? std::max(0, zrt::dev0.batch_def) : zrt::batch_default_for(d->dev);
+      d->batch_def = sim ? std::max(0, zrt::dev0.batch_gpu >= 0 ? zrt::dev0.batch_gpu : zrt::dev0.batch_def)
+                         : zrt::batch_default_for(d->dev);
       // (a GPU of another driver: ARC_BATCH's list append only where the loader exports it, as batch_fns otherwise
       //  takes its address from GPU 0's driver, which another driver's lists must not be given. Not on zctx alone:
       //  an isolated 1-GPU context (#219 Part A) is this driver's own, the append of GPU 0's driver is right there)
@@ -2881,8 +2938,9 @@ struct ClRt {
         if (!zl || !plat::dl_sym(zl, "zeCommandListImmediateAppendCommandListsExp")) d->batch_def = 0;
       }
       if (sim && i < (int)qs.size()) d->q_ord = qs[i].first, d->q_idx = qs[i].second;
+      d->cl_unordered = zrt::want_cl_unordered(*d);
       ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, (uint32_t)d->q_ord, (uint32_t)d->q_idx,
-                                 zrt::unordered() ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
+                                 d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
       ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx_of(*d), d->dev, &qd, &d->cl));
       if (sim) zlog::eprintf("inferzero: ARC_TP_SIM: shard %d on queue group %d, queue %d\n", i, d->q_ord, d->q_idx);
       zrt::devs.push_back(d);
@@ -2926,8 +2984,9 @@ struct ClRt {
       d->cl = nullptr;
       d->zctx = ctxs[i];
       d->zctx_iso = true;
+      d->cl_unordered = zrt::want_cl_unordered(*d);
       ze_command_queue_desc_t qd{ZE_STYPE_COMMAND_QUEUE_DESC, nullptr, (uint32_t)d->q_ord, (uint32_t)d->q_idx,
-                                 zrt::unordered() ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
+                                 d->cl_unordered ? 0u : 2u /* in order */, 2 /* asynchronous */, 0};
       ZE_CHECK(zeCommandListCreateImmediate(zrt::ctx_of(*d), d->dev, &qd, &d->cl));
     }
     return true;
