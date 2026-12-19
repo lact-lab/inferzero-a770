@@ -155,6 +155,7 @@ ARC_GEMV_DEEP	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_GRF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_GU	the generation GEMVs and the head	yes	user,sweep,kind,test	stays: a user option
 ARC_GEMV_MT_GRF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
+ARC_GEMV_MT_Q2F	the generation GEMVs and the head	yes	none	opt-in everywhere (bit for bit: two-pass verification activations fused in one gemv_mt launch; two A770s +5.5-6.6 % Qwen4 precise MTP, 0 spills): other kinds to measure before default
 ARC_GEMV_MT_ROWS	the generation GEMVs and the head	yes	kind	stays hidden: test / log / profile
 ARC_GEMV_PF	the generation GEMVs and the head	yes	sweep,kind	catalog + tuner
 ARC_GEMV_ROWS	the generation GEMVs and the head	yes	docs	catalog + tuner

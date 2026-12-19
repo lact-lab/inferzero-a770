@@ -2495,6 +2495,10 @@ __kernel void gemv_mt_v(__global const uchar* raw, int N, int K, __global const 
 }
 #undef MT_APO
 #undef MT_SCO
+#ifdef Q2F
+#undef MT_TH
+#undef MT_TOK
+#endif
 #endif
 // Matrix x few-tokens product on the padded raw rows (TB tokens share every weight read): used for small
 // batches such as speculative-decoding verification. Same structure as gemv; activations of token t are row t
@@ -2511,6 +2515,20 @@ __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const ui
   // read token T - 1, results not stored; lanes past the last superblock read a valid block and get a zero scale).
   // Same integer sums and float expression per (row, token) as the row-outer form: bit-identical.
   // (TB 8: GROWS 2 keeps the decoded rows and the 2 x 8 accumulators in registers.)
+#ifdef Q2F
+#if (TB & 1) || TB < 2
+#error "Q2F: gemv_mt requires even TB >= 2"
+#endif
+#define MT_TH (TB / 2)
+#define MT_TOK(t) min((t) % MT_TH, T - 1)
+#define MT_APO(t) (((t) >= MT_TH ? (size_t)Q2_AQ / 4 : (size_t)0) + (size_t)MT_TOK(t) * K4)
+#define MT_SCO(t) (((t) >= MT_TH ? (size_t)Q2_SC : (size_t)0) + (size_t)MT_TOK(t))
+#define MT_ABO(t) (((t) >= MT_TH ? (size_t)Q2_AB : (size_t)0) + (size_t)MT_TOK(t))
+#else
+#define MT_APO(t) ((size_t)min((t), T - 1) * K4)
+#define MT_SCO(t) ((size_t)min((t), T - 1))
+#define MT_ABO(t) ((size_t)min((t), T - 1))
+#endif
   __local uint win_all[16][WIN_CALLS * 16];
   // (win_all holds 16 sub-groups' windows: the launches use work-groups of 256 or 64. A larger group would share
   //  windows, a silent race: it returns instead. Audit 2026-11-12 #7; uniform over the group, before any barrier)
@@ -2569,12 +2587,11 @@ __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const ui
     }
 #pragma unroll
     for (int t = 0; t < TB; ++t) {
-      const int tc = min(t, T - 1);
-      __global const uint* apt = ap + (size_t)tc * K4;
+      __global const uint* apt = ap + MT_APO(t);
       const uint4 al = an;
       const float st = has ? sn : 0.0f;
 #if QT == Q2_K || QT == Q4_K || QT == Q5_K
-      const int b0 = ab0[tc], b1 = ab1[tc];
+      const int b0 = ab0[MT_ABO(t)], b1 = ab1[MT_ABO(t)];
 #endif
       an = vload4(1, apt);
       int lo[GROWS], hi[GROWS];
@@ -2588,8 +2605,8 @@ __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const ui
       for (int r = 0; r < GROWS; ++r) lo[r] += dot_4x8packed_ss_int(al.w, w[r][3]);
       const uint4 ah = an;
       if (t + 1 < TB) {
-        an = vload4(0, ap + (size_t)min(t + 1, T - 1) * K4);
-        sn = ascb[min(t + 1, T - 1)];
+        an = vload4(0, ap + MT_APO(t + 1));
+        sn = ascb[MT_SCO(t + 1)];
       }
 #pragma unroll
       for (int r = 0; r < GROWS; ++r) hi[r] = dot_4x8packed_ss_int(ah.x, w[r][4]);
@@ -2609,6 +2626,19 @@ __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const ui
       }
     }
   }
+#ifdef Q2F
+#pragma unroll
+  for (int r = 0; r < GROWS; ++r)
+#pragma unroll
+    for (int t = 0; t < MT_TH; ++t) {
+      const float v = sub_group_reduce_add(acc[r][t]), v2 = sub_group_reduce_add(acc[r][t + MT_TH]);
+      const int n = r0 + r;
+      if (lane == 0 && n < N && t < T) {
+        __global float* dst = mt_dst(C, ldc, c_off, n, t MT_SPLIT_USE);
+        if (dst) *dst = (accumulate ? *dst + v : v) + v2;
+      }
+    }
+#else
 #pragma unroll
   for (int r = 0; r < GROWS; ++r)
 #pragma unroll
@@ -2620,6 +2650,14 @@ __kernel void gemv_mt(__global const uchar* raw, int N, int K, __global const ui
         if (dst) *dst = accumulate ? *dst + v : v;
       }
     }
+#endif
+#undef MT_APO
+#undef MT_SCO
+#undef MT_ABO
+#ifdef Q2F
+#undef MT_TH
+#undef MT_TOK
+#endif
 }
 #undef MT_SPLIT_ARG
 #undef MT_SPLIT_USE

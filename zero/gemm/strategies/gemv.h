@@ -503,10 +503,15 @@ void plan_gemv(const GpuWeight& w, gemm::GemvParams& g) const {
 // length and token count, then by the GPU's thread count on discrete cards (gemv_mt_rows_by_threads).
 // 27B, 8 rows (bench/gemv_bench): IQ3_XXS gate 23.4 -> 42.9 GB/s with 4 rows per sub-group, IQ3_S down (now gemv_mt_v)
 // 22.6 -> 38.9 with 2; Q6_K one row (it spills with more)
+// ARC_GEMV_MT_Q2F=1 (opt-in): fuse both passes in gemv_mt (-DQ2F) for non-codebook two-pass weights.
+static bool gemv_mt_q2f_on() {
+  static const bool v = getenv("ARC_GEMV_MT_Q2F") && atoi(getenv("ARC_GEMV_MT_Q2F")) != 0;
+  return v;
+}
 void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
   // (Qwen3-ASR's Q8_0 in two-pass mode, 2-4 rows (batched parts): gemv_mt_v, both passes over one read of the weights
-  //  (gemv_mt has no -DQ2F: two launches, every matrix read twice). Tiled IQ3_S, ARC_IQ3S_TILE: gemv_mt with the IQ3T
-  //  decode; gemv_mt_v reads one superblock a lane)
+  //  (gemv_mt takes -DQ2F with opt-in ARC_GEMV_MT_Q2F=1). Tiled IQ3_S, ARC_IQ3S_TILE: gemv_mt with the IQ3T decode;
+  //  gemv_mt_v reads one superblock a lane)
   m.vk = gemv_v_ok(w) || (w.type == GGML_IQ3_S && !w.iq3t) || (hp.qwen3 && w.type == GGML_Q8_0 && q2_fuse_ && acc <= 1);
   int gr = m.vk ? gemv_v_rows(w) : w.N <= 4096 ? 1 : w.N <= 8192 ? 2 : 4;
   // Below 6 tokens (MTP verification of prose: 2-3 rows) 4 rows per sub-group for the codebook types and for long rows
@@ -529,9 +534,16 @@ void plan_gemv_mt(const GpuWeight& w, int acc, gemm::GemvMtParams& m) const {
     static const int mt_rows = getenv("ARC_GEMV_MT_ROWS") ? std::clamp(atoi(getenv("ARC_GEMV_MT_ROWS")), -1, 8) : -1;
     if (mt_rows >= 1 && !m.vk) gr = mt_rows;
   }
-  // (two-pass mode, 2-4 tokens: gemv_mt_v with the residuals as TB further slots, -DQ2F, both passes in one launch)
-  m.fused = q2_fuse_ && m.vk && acc <= 1;
+  // (two-pass mode, 2-4 tokens: gemv_mt_v (and gemv_mt with ARC_GEMV_MT_Q2F=1) with residuals as TB further slots)
+  m.fused = q2_fuse_ && (m.vk || (!w.iq3t && gemv_mt_q2f_on())) && acc <= 1;
   m.rows = gemv_mt_rows_by_threads(w, cur_T_, gr, m.fused);
+  if (!m.vk && m.fused) {
+    // (keep rows * tb <= 16 across T = 2..4, including ARC_GEMV_MT_ROWS overrides; B-series promotes >= 15 to 256 GRF)
+    m.rows = std::min(m.rows, 16 / (2 * cur_T_));
+    static std::atomic<bool> q2f_said{false};
+    if (!q2f_said.exchange(true, std::memory_order_relaxed))
+      LOG_INF("inferzero: ARC_GEMV_MT_Q2F=1: fused two-pass gemv_mt active\n");
+  }
   m.tb = m.fused ? 2 * cur_T_ : cur_T_;
   // (the fused form at rows x slots >= 32 spills with the B-series' 128, ocloc 26.24 bmg-g31: 4 rows and 4 tokens 14-50
   //  scratch messages a thread, 2 rows and 8 tokens 21-55; 16 or fewer none. Kept at 128 until a B60 / B70 MTP A B with

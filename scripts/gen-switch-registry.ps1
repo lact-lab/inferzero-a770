@@ -299,6 +299,9 @@ $overrides["GV_DEEP"] = "opt-in everywhere (bit for bit): the B60 to measure (ge
 $overrides["GEMV_WIDE"] = "opt-in everywhere (bit for bit): the B60 to measure (gemv_probe's wide rows), then the default where it wins"
 $overrides["MT_STACK"] = ("the default on Alchemist since 2026-12-19 (bit for bit: two A770s +2.3-5.5 % with MTP " +
   "on the 35B MoE models, #228); other kinds to measure before default")
+# (T035: opt-in two-pass verification activation fusion in gemv_mt, -DQ2F; off by default)
+$overrides["GEMV_MT_Q2F"] = ("opt-in everywhere (bit for bit: two-pass verification activations fused in one " +
+  "gemv_mt launch; two A770s +5.5-6.6 % Qwen4 precise MTP, 0 spills): other kinds to measure before default")
 # (feat/gdn-spec-fuse: a MTP verification pass's GDN gates fused with the conv history saved in the update;
 #  bit for bit, opt-in until the owners measure)
 $overrides["GDN_SPEC_FUSE"] = ("opt-in everywhere (bit for bit): measured on A770, " +
