@@ -315,6 +315,50 @@
   // (a layer split's stage loop, zero/mgpu/engine_pp.h: whether this engine streams experts, and the RAM tier it kept)
   bool has_expert_stream() const { return xc_ != nullptr; }
   uint64_t ram_tier_cap_bytes() const { return xc_ ? xc_->st.ram_capacity() : 0; }
+  // (a layer split's dry probe, zero/mgpu/engine_pp.h: estimated RAM tier bytes needed for this stage's complement
+  //  experts + packing room + checkpoint reserve, matching expert_cache_want() and fit_tier_to_complement())
+  uint64_t dry_ram_tier_need_bytes() const {
+    if (!opt.dry || !stream_ || stream_bytes_ == 0 || opt.pp_size <= 1) return 0;
+    const double GiB = 1073741824.0;
+    const int lb = std::max(0, opt.pp_begin);
+    const int le = opt.pp_end < 0 ? hp.n_layer : std::min(opt.pp_end, hp.n_layer);
+    const uint64_t n_stage = (uint64_t)std::max(1, le - lb) + (mtp_placed() && !mtp_ext_ && !mtp_pin_ ? 1ull : 0ull);
+    // (undo engine.h's dry 1-layer cache floor; add 4 KiB per expert for expert-file record alignment)
+    const uint64_t dry_floor = (uint64_t)(size_t)((double)stream_bytes_ / std::max<size_t>(1, layers_.size()));
+    const uint64_t pre_cache = gpu_bytes > dry_floor ? (uint64_t)gpu_bytes - dry_floor : 0;
+    const uint64_t all = stream_bytes_ + n_stage * (uint64_t)std::max(0, hp.n_expert) * 4096ull;
+    uint64_t want = 0;
+    const char* env_gb = getenv("ARC_XCACHE_GB");
+    if (opt.expert_cache_gb > 0) {
+      want = (uint64_t)(opt.expert_cache_gb * GiB);
+    } else if (opt.expert_cache_pct > 0) {
+      want = (uint64_t)(all * std::min(opt.expert_cache_pct, 100.0) / 100.0);
+    } else if (env_gb) {
+      want = (uint64_t)(atof(env_gb) * GiB);
+    } else {
+      const bool sim = getenv("ARC_TP_SIM") && atoi(getenv("ARC_TP_SIM")) != 0;
+      uint64_t share = device_mem();
+      const uint64_t slack = (uint64_t)driver_slack();
+#ifdef _WIN32
+      // (on Windows, real load reads ze_sysman_mem() lazily at size_expert_cache() after load_weights() has already
+      //  allocated non-buffer weights; subtract them here so the dry probe matches real share)
+      if (sysman_cap_ < UINT64_MAX && !sim) {
+        const uint64_t weights_only = pre_cache > mem_bufs_ ? pre_cache - mem_bufs_ : 0;
+        const uint64_t est_cap = sysman_cap_ > weights_only ? sysman_cap_ - weights_only : 0;
+        share = std::min(share, est_cap);
+      }
+#endif
+      uint64_t limit = share > slack ? share - slack : 0;
+      if (sim) limit /= (uint64_t)opt.pp_size;
+      const uint64_t used = pre_cache + (uint64_t)(0.1 * GiB) +
+                            snapshot_bytes() * (uint64_t)std::max(opt.slots, 1) + opt.stream_reserve;
+      want = limit > used ? limit - used : 0;
+    }
+    const uint64_t min_cache = stream_bytes_ / n_stage;
+    want = std::min(std::max(want, min_cache), all);
+    const uint64_t comp = all > want ? all - want : 0;
+    return comp > 0 ? comp + xram::pack_room(comp) + ckpt_reserve() : 0;
+  }
  private:
   void fit_tier_to_complement() {
     ExpertStore& st = xc_->st;

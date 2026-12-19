@@ -105,6 +105,33 @@ inline uint64_t pp_stage_offer(uint64_t rem, int stage_layers, int rem_layers, u
 // Budget remaining after a layer-split stage kept `used` bytes (its RAM tier plus any prompt-checkpoint reserve).
 inline uint64_t pp_stage_remaining(uint64_t rem, uint64_t used) { return rem > used ? rem - used : 0; }
 
+// A layer split's automatic RAM tier offer for stage r weighted by each remaining stage's dry-probe complement need
+// (`needs[0..n_rem)`), capped per stage (`stage_cap`, 0: none). Reserves at least 1 GiB (engine_stream.h's minimum
+// tier) for each remaining stage with nonzero need when the budget allows, so no needy tail is silently dropped to 0.
+// When every remaining stage fits in VRAM (or no needs were probed), falls back to the layer-weighted offer.
+inline uint64_t pp_stage_offer_by_need(uint64_t rem, const uint64_t* needs, int n_rem, int stage_layers,
+                                       int rem_layers, uint64_t stage_cap = 0) {
+  if (rem == 0 || n_rem <= 0) return 0;
+  if (!needs) return pp_stage_offer(rem, stage_layers, rem_layers, stage_cap);
+  auto cap = [&](uint64_t x) { return stage_cap > 0 ? std::min(x, stage_cap) : x; };
+  uint64_t eff_sum = 0;
+  int later_needy = 0;
+  for (int i = 0; i < n_rem; ++i) {
+    const uint64_t e = cap(needs[i]);
+    eff_sum += e;
+    if (i > 0 && e > 0) ++later_needy;
+  }
+  if (eff_sum == 0) return pp_stage_offer(rem, stage_layers, rem_layers, stage_cap);
+  const uint64_t eff0 = cap(needs[0]);
+  if (eff0 == 0) return 0;
+  uint64_t share = eff0 >= eff_sum ? rem : (uint64_t)((double)rem * (double)eff0 / (double)eff_sum);
+  if (later_needy > 0 && rem >= (uint64_t)(later_needy + 1) * kGiB) {
+    const uint64_t max_share = rem - (uint64_t)later_needy * kGiB;
+    share = std::clamp(share, kGiB, max_share);
+  }
+  return stage_cap > 0 ? std::min(share, stage_cap) : share;
+}
+
 // Physical RAM ceiling for one shared host budget (all stages of an isolated-context layer split, matching one GPU's
 // rule): the free RAM beyond 16 GiB (+ extra_keep for staging / host weights), or half the free RAM leaving 4 GiB +
 // extra_keep on smaller machines (#219).

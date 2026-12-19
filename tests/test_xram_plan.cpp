@@ -253,6 +253,103 @@ int main() {
     CHECK(taken == 22);                              // (2x a piece: 22 pieces map 44 of the 47.18)
     CHECK(used == gib(44) && used < b);               // (stopped before the sum reached the budget)
   }
+  // deficit-weighted layer-split RAM tier offers (pp_stage_offer_by_need): stage r is offered from rem weighted by
+  // each remaining stage's dry-probe complement need (capped per stage), falling back to layer share when all 0
+  // Flash-Next 0.20,0.80 (38/10 layers), 39.9 GiB budget, needs {35.7, 2.5} GiB: stage 0 gets ~37.29 GiB (covers
+  // 35.7 without SSD spill), leaving 4.2 GiB for stage 1 (covers 2.5; 0 GiB wasted vs old 5.8 GiB)
+  {
+    const uint64_t needs[2] = {gib(35.7), gib(2.5)};
+    const uint64_t o0 = pp_stage_offer_by_need(gib(39.9), needs, 2, 38, 48, 0);
+    CHECK(o0 >= gib(37.2) && o0 <= gib(37.4));
+    CHECK(o0 >= needs[0]);
+    const uint64_t rem0 = pp_stage_remaining(gib(39.9), needs[0]);
+    const uint64_t o1 = pp_stage_offer_by_need(rem0, needs + 1, 1, 10, 10, 0);
+    CHECK(o1 == rem0 && o1 >= needs[1]);
+  }
+  // tight shared-context budget (15.6 GiB), same needs {35.7, 2.5}: ~14.58 / ~1.02, all 15.6 GiB offered
+  {
+    const uint64_t needs[2] = {gib(35.7), gib(2.5)};
+    const uint64_t o0 = pp_stage_offer_by_need(gib(15.6), needs, 2, 38, 48, 0);
+    CHECK(o0 >= gib(14.5) && o0 <= gib(14.65));
+    const uint64_t rem0 = pp_stage_remaining(gib(15.6), o0);
+    const uint64_t o1 = pp_stage_offer_by_need(rem0, needs + 1, 1, 10, 10, 0);
+    CHECK(o0 + o1 == gib(15.6));
+  }
+  // 1 GiB minimum tier floor preserved for needy tail (engine_stream.h drops < 1 GiB to 0):
+  // tight 15.6 GiB with {36.2, 2.3} clamps stage 0 to 14.6 so stage 1 keeps 1.0 GiB; live 36.8 GiB gives ~34.6 / ~2.2
+  {
+    const uint64_t needs[2] = {gib(36.2), gib(2.3)};
+    const uint64_t t0 = pp_stage_offer_by_need(gib(15.6), needs, 2, 38, 48, 0);
+    CHECK(t0 == gib(14.6));
+    const uint64_t t1 = pp_stage_offer_by_need(pp_stage_remaining(gib(15.6), t0), needs + 1, 1, 10, 10, 0);
+    CHECK(t1 == gib(1.0) && t0 + t1 == gib(15.6));
+
+    const uint64_t l0 = pp_stage_offer_by_need(gib(36.8), needs, 2, 38, 48, 0);
+    CHECK(l0 >= gib(34.5) && l0 <= gib(34.7));
+    const uint64_t l1 = pp_stage_offer_by_need(pp_stage_remaining(gib(36.8), l0), needs + 1, 1, 10, 10, 0);
+    CHECK(l1 >= gib(1.9) && l0 + l1 == gib(36.8));
+  }
+  // reverse asymmetric (a3: stage 0 fits in VRAM, stage 1 needs 37.6 GiB): 0 / 39.9 GiB
+  {
+    const uint64_t needs[2] = {0, gib(37.6)};
+    CHECK(pp_stage_offer_by_need(gib(39.9), needs, 2, 10, 48, 0) == 0);
+    CHECK(pp_stage_offer_by_need(gib(39.9), needs + 1, 1, 38, 38, 0) == gib(39.9));
+  }
+  // both fit in VRAM (needs {0, 0}): falls back to layer-weighted offer (7.8 GiB for 24/48 of 15.6 GiB)
+  {
+    const uint64_t needs[2] = {0, 0};
+    const uint64_t o0 = pp_stage_offer_by_need(gib(15.6), needs, 2, 24, 48, 0);
+    CHECK(o0 == pp_stage_offer(gib(15.6), 24, 48, 0));
+    CHECK(o0 >= gib(7.79) && o0 <= gib(7.81));
+  }
+  // 3 GPUs mixed zero/nonzero: tight (20 GiB, {20, 0, 10} -> 13.33 / 0 / 6.67) and ample (36 GiB, {25, 5, 5})
+  {
+    const uint64_t nt[3] = {gib(20), 0, gib(10)};
+    const uint64_t t0 = pp_stage_offer_by_need(gib(20), nt, 3, 16, 48, 0);
+    CHECK(t0 >= gib(13.3) && t0 <= gib(13.4));
+    const uint64_t rem1 = pp_stage_remaining(gib(20), t0);
+    CHECK(pp_stage_offer_by_need(rem1, nt + 1, 2, 16, 32, 0) == 0);
+    const uint64_t t2 = pp_stage_offer_by_need(rem1, nt + 2, 1, 16, 16, 0);
+    CHECK(t0 + t2 == gib(20));
+
+    const uint64_t na[3] = {gib(25), gib(5), gib(5)};
+    const uint64_t a0 = pp_stage_offer_by_need(gib(36), na, 3, 16, 48, 0);
+    CHECK(a0 >= gib(25.6) && a0 <= gib(25.8));
+    const uint64_t ar0 = pp_stage_remaining(gib(36), na[0]);
+    const uint64_t a1 = pp_stage_offer_by_need(ar0, na + 1, 2, 16, 32, 0);
+    CHECK(a1 >= gib(5.49) && a1 <= gib(5.51));
+    const uint64_t ar1 = pp_stage_remaining(ar0, na[1]);
+    CHECK(pp_stage_offer_by_need(ar1, na + 2, 1, 16, 16, 0) == gib(6));
+  }
+  // Linux per-stage cap (32 GiB): capped eff weights and per-stage offer ceiling
+  {
+    const uint64_t cap = gib(32);
+    const uint64_t n1[2] = {gib(20), gib(40)};  // eff {20, 32}, sum 52
+    const uint64_t o0 = pp_stage_offer_by_need(gib(50), n1, 2, 24, 48, cap);
+    CHECK(o0 >= gib(19.2) && o0 <= gib(19.3));
+    const uint64_t o1 = pp_stage_offer_by_need(pp_stage_remaining(gib(50), o0), n1 + 1, 1, 24, 24, cap);
+    CHECK(o0 + o1 == gib(50));
+
+    const uint64_t n2[2] = {gib(40), gib(20)};  // eff {32, 20}, sum 52
+    const uint64_t p0 = pp_stage_offer_by_need(gib(50), n2, 2, 24, 48, cap);
+    CHECK(p0 >= gib(30.7) && p0 <= gib(30.85));
+    const uint64_t p1 = pp_stage_offer_by_need(pp_stage_remaining(gib(50), p0), n2 + 1, 1, 24, 24, cap);
+    CHECK(p0 + p1 == gib(50));
+
+    const uint64_t q0 = pp_stage_offer_by_need(gib(60), n2, 2, 24, 48, cap);
+    CHECK(q0 == cap);
+    const uint64_t q1 = pp_stage_offer_by_need(pp_stage_remaining(gib(60), q0), n2 + 1, 1, 24, 24, cap);
+    CHECK(q1 == gib(28));
+  }
+  // guards: empty budget, no remaining stages, null needs fallback, single nonzero stage capped
+  {
+    const uint64_t nz[2] = {gib(10), 0};
+    CHECK(pp_stage_offer_by_need(0, nz, 2, 24, 48, 0) == 0);
+    CHECK(pp_stage_offer_by_need(gib(10), nz, 0, 24, 48, 0) == 0);
+    CHECK(pp_stage_offer_by_need(gib(15.6), nullptr, 2, 24, 48, 0) == pp_stage_offer(gib(15.6), 24, 48, 0));
+    CHECK(pp_stage_offer_by_need(gib(40), nz, 2, 24, 48, 0) == gib(40));
+    CHECK(pp_stage_offer_by_need(gib(40), nz, 2, 24, 48, gib(32)) == gib(32));
+  }
   if (fails) { printf("%d FAILED\n", fails); return 1; }
   printf("ALL OK\n");
   return 0;

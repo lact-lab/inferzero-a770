@@ -218,11 +218,12 @@ class PpEngine {
     zrt::Dev* const saved = zrt::cur;
     struct Back { zrt::Dev* s; ~Back() { zrt::cur = s; } } back{saved};
     // (a MoE model's RAM tier, one budget for all the stages, measured once before any of them pins memory: the free
-    //  RAM beyond 16 GiB halved, as a tensor split's, offered by each stage's share of the layers, and a stage that
-    //  keeps less than its offer (its experts fit its card's cache) leaves the unused part for the stages after it
-    //  (#219). Each stage took the one-GPU rule before, the free RAM less 16 GiB, and the stages are built one after
-    //  another, so the first could pin nearly all of it (QUEUE row: a layer split's memory plan, B.2). ARC_XRAM_GB or
-    //  --expert-ram still give each stage that much; a dense model has no tier)
+    //  RAM beyond 16 GiB halved, as a tensor split's, offered by each remaining stage's dry-probe complement need so
+    //  a later stage that fits its card does not strand RAM while an earlier stage spills to SSD (carry-forward kept,
+    //  falling back to layer share when no deficit is probed; #219). Each stage took the one-GPU rule before, the free
+    //  RAM less 16 GiB, and the stages are built one after another, so the first could pin nearly all of it (QUEUE
+    //  row: a layer split's memory plan, B.2). ARC_XRAM_GB or --expert-ram still give each stage that much; a dense
+    //  model has no tier)
     std::vector<double> ram_gb(n, -1.0);
     const bool auto_xram = o.expert_ram_gb < 0 && !getenv("ARC_XRAM_GB") && !zrt::integrated();
     // (#219 Part A: open() above gave every GPU a context of its own when ARC_PP_XRAM=1 asked for it; a GPU it could
@@ -320,6 +321,8 @@ class PpEngine {
     };
     bool mtp_want = o.mtp;
     bool mtp_probed = false;
+    std::vector<uint64_t> stage_need(n, 0);
+    bool need_probed = false;
     if (!o.dry && o.mtp) {
       struct ProbeInfo {
         bool fits = true, placed = false;
@@ -340,6 +343,7 @@ class PpEngine {
         pi.slack = probe.host_weight_bytes() > 0 ? 0 : Engine::driver_slack();
         pi.mtp = probe.mem_parts(probe.ctx).mtp;
         pi.kv = (double)probe.mtp_kv_bytes(probe.ctx);
+        if (auto_xram) stage_need[r] = probe.dry_ram_tier_need_bytes();
         if (!pi.fits && fail_r < 0) fail_r = r;
       }
       if (!info.back().placed) {
@@ -362,6 +366,7 @@ class PpEngine {
         }
       } else {
         mtp_probed = true;
+        need_probed = true;
       }
       static const bool trace = getenv("ARC_MTP_TRACE") && atoi(getenv("ARC_MTP_TRACE")) != 0;
       if (trace) {
@@ -383,12 +388,14 @@ class PpEngine {
         }
       }
     }
-    if (!o.dry && !sim() && !mtp_probed) {
+    if (!o.dry && !mtp_probed && (!sim() || auto_xram)) {
       for (int r = 0; r < n; ++r) {
         zrt::cur = zrt::devs[gpu_of(r, n)];
         Engine probe(path, make_probe_opts(r, mtp_want));
-        if (!probe.fits_share() && (is_auto || probe.max_fitting_ctx() == 0)) throw_unfit(r, probe);
+        if (!sim() && !probe.fits_share() && (is_auto || probe.max_fitting_ctx() == 0)) throw_unfit(r, probe);
+        if (auto_xram) stage_need[r] = probe.dry_ram_tier_need_bytes();
       }
+      need_probed = true;
     }
     bool any_streamed = false;
     try {
@@ -397,9 +404,12 @@ class PpEngine {
         EngineOptions so = stage_options(o, c, r, mtp_want);
         if (r < (int)host_gb.size() && host_gb[r] >= 0 && so.host_weights_gb < 0) so.host_weights_gb = host_gb[r];
         if (auto_xram) {
-          // (this stage's offer from the budget still free, not its share of the whole: a stage that kept less
-          //  leaves the rest for the stages after it; 0: no tier)
-          const uint64_t offer = xram::pp_stage_offer(xram_rem_b, c[r + 1] - c[r], c[n] - c[r], xram_stage_cap);
+          // (this stage's offer from the budget still free, weighted by each remaining stage's dry-probe complement
+          //  need so a later stage with spare VRAM does not strand RAM while an earlier one spills to SSD; 0: no tier)
+          const uint64_t offer = need_probed
+              ? xram::pp_stage_offer_by_need(xram_rem_b, stage_need.data() + r, n - r, c[r + 1] - c[r], c[n] - c[r],
+                                             xram_stage_cap)
+              : xram::pp_stage_offer(xram_rem_b, c[r + 1] - c[r], c[n] - c[r], xram_stage_cap);
           so.expert_ram_gb = (double)offer / GiB;
           so.expert_ram_auto = true;
         } else if (ram_gb[r] >= 0) {
