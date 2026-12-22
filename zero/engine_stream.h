@@ -845,6 +845,7 @@
   cl_mem xh_tiles_ = nullptr;
   int xh_stride_ = 0;
   std::vector<int> xh_il_;
+  uint64_t xh_sync_gen_ = 0;
   void xhost_record(int il, int NU) {
     if ((int)xh_il_.size() >= kXhVisits) return;
     if (!xh_tiles_) {
@@ -856,11 +857,14 @@
     }
     CL_CHECK(clEnqueueCopyBuffer(cl_.queue, mtiles_, xh_tiles_, 0, xh_il_.size() * xh_stride_ * 4, xh_stride_ * 4, 0,
                                  nullptr, nullptr));
+    xh_sync_gen_ = zrt::D().sync_gen.load(std::memory_order_relaxed);
     xh_il_.push_back(il);
   }
   void xhost_token_start() {
     if (!xh_il_.empty()) {
-      zrt::sync();  // (the token before finished: its lists are in xh_host_; nearly always idle here already)
+      // (skip redundant host sync when a sync already completed after the last xhost_record copy, e.g. logits read;
+      //  same Dev::sync_gen guard as Engine::write_nowait)
+      if (zrt::D().sync_gen.load(std::memory_order_relaxed) == xh_sync_gen_) zrt::sync();
       std::vector<int> ids;
       for (size_t v = 0; v < xh_il_.size(); ++v) {
         const int* tl = xh_host_ + v * xh_stride_;

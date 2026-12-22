@@ -750,6 +750,7 @@ inline WhyRow& why_row(const char* w) {
 }
 // the immediate list is cut here: the kernels since the last cut end a segment
 inline bool dep_on();
+inline bool guard_on();
 inline thread_local dep::Steps dep_steps;  // (this thread's launches, ARC_LAUNCH_STATS=2)
 inline void cut_note(Dev& d) {
   if (!launch_stats_on() || !d.ls_k.exchange(0, std::memory_order_relaxed)) return;
@@ -1912,6 +1913,28 @@ inline cl_int clEnqueueCopyBuffer(cl_command_queue, cl_mem src, cl_mem dst, size
     zlog::eprintf("inferzero: copy of %zu bytes past a buffer's end (source %zu + %zu of %zu, destination %zu + %zu of %zu; refused)\n",
             n, so, n, src->size, doff, n, dst->size);
     return -30;
+  }
+  // (ARC_BATCH: record into the active list so mid-step copies such as xhost_record do not cut the batch into
+  //  per-layer segments on Windows WDDM; falls back to imm() if recording fails or debug modes are on)
+  static const bool no_sync_each = !(getenv("ARC_ZE_SYNC_EACH") && atoi(getenv("ARC_ZE_SYNC_EACH")) != 0);
+  static const bool no_fake_oom = !getenv("ARC_FAKE_OOM");
+  static const bool no_watch = !(getenv("ARC_ZE_WATCH") && atol(getenv("ARC_ZE_WATCH")) > 0);
+  if (no_sync_each && no_fake_oom && no_watch && !ev && !zrt::guard_on() && !zrt::dep_on() && !zrt::grouping()) {
+    zrt::Dev& d = zrt::D();
+    const bool same_dev = (!src->d || src->d == &d) && (!dst->d || dst->d == &d);
+    if (same_dev && zrt::batching(d)) {
+      const bool u = zrt::unordered(d);
+      if (u && d.rec && d.rec_n >= d.rec_cap) zrt::flush(d);
+      ze_command_list_handle_t rl = zrt::rec_list(d);
+      bool ok = true;
+      if (u && d.rec_n > 0) ok = zeCommandListAppendBarrier(rl, nullptr, 0, nullptr) == ZE_RESULT_SUCCESS;
+      if (ok && zeCommandListAppendMemoryCopy(rl, dst->ptr + doff, src->ptr + so, n, nullptr, 0, nullptr) ==
+                    ZE_RESULT_SUCCESS) {
+        ++d.rec_n;
+        if (d.rec_n >= d.rec_cap) zrt::flush(d);
+        return CL_SUCCESS;
+      }
+    }
   }
   const zrt::WhyDefault why("copy");
   ZE_CHECK(zeCommandListAppendMemoryCopy(zrt::imm(), dst->ptr + doff, src->ptr + so, n, nullptr, 0, nullptr));
