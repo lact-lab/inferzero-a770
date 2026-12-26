@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Qwen4 default (`balanced`) mode generates faster at long contexts, same short-context logits** (#317). When the
+  KV8 f16 ring (`kv8_win() == 128`) was active, QSA decode attention turned off `QLIST` and split `[0, wstart)` into
+  uniform 256-key ranges, leaving most splits empty. Now `QLIST` splits the listed int8 tiles below `wstart` while the
+  final split covers `[wstart, pos]` in f16 (no new switch; `ARC_ATTN_PLAN=qsl=0` restores the old split). On an A770
+  (Windows, Qwen4 UD-IQ4_XS, 8K-32K code): 2-GPU plain generation +9.2 to +12.0 % (42.0-42.7 -> 46.4-47.1 tok/s),
+  1-GPU +7.0 to +15.7 %, 16K attention -62.4 % plain / -56.4 % MTP. Short prompts (< 2,048 tokens) and other models
+  are bit-identical.
 - **Stopping the server keeps the open chat.** With a session cache on (the launchers' default), Ctrl+C, `docker stop`,
   a closed console window and the Linux launcher ended the server without saving the chat it held, so the next start
   read it all again; and with `--no-webui` `zero-server stop` and `restart` could not save it either, without a word.

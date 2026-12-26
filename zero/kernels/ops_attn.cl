@@ -1596,25 +1596,6 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
   const int lane = get_sub_group_local_id(), split = get_global_id(0) / SG;
   const int g = get_global_id(1) / NSP, h0 = g * HPG + (get_global_id(1) % NSP) * HS;
   const int lo = win > 0 ? max(0, pos - win + 1) : 0;
-#ifdef QLIST
-  // (-DQLIST with QSA, 2026-12-09, the plan's qsl: the split takes equal shares of the row's seen tiles, qsa_select
-  //  -DQSA_LIST, not a key range; kstart / slen unused. Each tile as before)
-  const int k1 = pos + 1;
-  __global const int* trow = tl + (size_t)qrow * tls;
-  const int ntl = trow[0], chunk = (ntl + nsplit - 1) / nsplit, i0 = split * chunk, i1 = min(ntl, i0 + chunk);
-#else
-  const int k0 = max(kstart + split * slen, lo & ~15), k1 = min(pos + 1, kstart + (split + 1) * slen);
-#endif
-  uint qw[HS][KC];
-  float qs[HS][SB];
-#pragma unroll
-  for (int r = 0; r < HS; ++r) {
-    __global const uint* qp = (__global const uint*)(qi + ((size_t)qrow * nh + h0 + r) * HD);
-#pragma unroll
-    for (int c = 0; c < KC; ++c) qw[r][c] = qp[c * 16 + lane];
-#pragma unroll
-    for (int c = 0; c < SB; ++c) qs[r][c] = qsc[((size_t)qrow * nh + h0 + r) * SB + c] * M_LOG2E_F;
-  }
   float o[HS][DPL], mx[HS], lp[HS];
   float pk[HS], pb[HS], sacc[HS];
 #pragma unroll
@@ -1683,8 +1664,34 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
   }
 #endif
 #ifdef QLIST
+  // (-DQLIST with QSA, 2026-12-09, the plan's qsl: the split takes equal shares of the row's seen tiles, qsa_select
+  //  -DQSA_LIST, not a key range; kstart / slen unused. With KV8_RING the ring split owns keys >= wstart)
+#ifdef KV8_RING
+  const int k1 = wsplit >= 0 ? min(pos + 1, wstart) : pos + 1;
+#else
+  const int k1 = pos + 1;
+#endif
+  __global const int* trow = tl + (size_t)qrow * tls;
+  const int ntl = trow[0], chunk = (ntl + nsplit - 1) / nsplit, i0 = split * chunk, i1 = min(ntl, i0 + chunk);
+#else
+  const int k0 = max(kstart + split * slen, lo & ~15), k1 = min(pos + 1, kstart + (split + 1) * slen);
+#endif
+  uint qw[HS][KC];
+  float qs[HS][SB];
+#pragma unroll
+  for (int r = 0; r < HS; ++r) {
+    __global const uint* qp = (__global const uint*)(qi + ((size_t)qrow * nh + h0 + r) * HD);
+#pragma unroll
+    for (int c = 0; c < KC; ++c) qw[r][c] = qp[c * 16 + lane];
+#pragma unroll
+    for (int c = 0; c < SB; ++c) qs[r][c] = qsc[((size_t)qrow * nh + h0 + r) * SB + c] * M_LOG2E_F;
+  }
+#ifdef QLIST
   for (int ii = i0; ii < i1; ++ii) {
     const int t0 = trow[1 + ii] * 16;
+#ifdef KV8_RING
+    if (wsplit >= 0 && t0 >= wstart) break;  // (qsa_select lists tiles in ascending order)
+#endif
 #else
   for (int t0 = k0; t0 < k1; t0 += 16) {
 #endif

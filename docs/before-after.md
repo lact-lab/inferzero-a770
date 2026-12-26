@@ -81,6 +81,25 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, QSA decode attention keeps `QLIST` enabled with the KV8 f16 ring** (#317; `zero/engine_qwen.h`,
+  `zero/kernels/ops_attn.cl`, no new switch). `56263cc9` left `QLIST` off when `kv8_win() > 0`, so Qwen4's balanced
+  mode split `[0, wstart)` into uniform 256-key ranges where most splits were empty. Now the listed int8 tiles below
+  `wstart` split evenly and the last split covers `[wstart, pos]` in f16 (`ARC_ATTN_PLAN=qsl=0`: the old split;
+  `qsl=2`: 160 rows, 0 differ). lact-lab's A770, Windows 11, driver `32.0.101.9261`, Qwen4 UD-IQ4_XS balanced,
+  warm A B B A, 128 generated tokens:
+
+  | Case | `qsl=0` | `qsl=1` | |
+  |---|---:|---:|---|
+  | 2G 8K / 16K / 32K plain, tok/s | 42.01 / 42.72 / 42.13 | 47.05 / 46.67 / 46.35 | +12.0 / +9.2 / +10.0 % |
+  | 2G 8K / 16K / 32K MTP, tok/s | 60.04 / 50.10 / 49.82 | 57.95 / 58.01 / 65.60 | -3.5 / +15.8 / +31.7 % |
+  | 2G 8K / 16K / 32K MTP, verify ms/p | 31.0 / 30.5 / 30.1 | 27.9 / 27.4 / 29.5 | -10.0 / -10.2 / -2.0 % |
+  | 1G 8K / 16K plain, tok/s | 31.61 / 33.28 | 36.57 / 35.61 | +15.7 / +7.0 % |
+  | 2G 16K `ARC_BATCH=0` plain / MTP, tok/s | 12.22 / 23.99 | 12.63 / 26.20 | +3.4 / +9.2 % |
+
+  16K `--prof-gen` `attention` (64 tok): 277.0 -> 104.0 ms plain (-62.4 %, 41.8/45.2 -> 121.5/113.4 GB/s),
+  160.6 -> 70.1 ms MTP (-56.4 %). Short prompts (< 2,048 tokens: `prose480` 0.01016, `decodecl480` 0.01262),
+  Qwen4 fast, Tiel-Coder 35B and Qwen3.5-9B are bit-identical. Balanced vs float precise KL at 3,584 (256 pos)
+  0.699 -> 0.717, at 16K (128 pos) 1.954 -> 1.773 (top-1 70.1 -> 73.2 %). 0 new spills (`attn_decode` 0 B).
 - **2026-12-26, no change: release 2026.12.25.01 on our test machine**, the numbers of the website's tables. Linux, a Core
   Ultra 5 245K with 45 GB of RAM, one card, defaults; a prompt of 4,096 tokens of code (`--text-file`), then 128
   generated; two processes a model, tok/s. The prompts are the second and third of each process, generation that of the
