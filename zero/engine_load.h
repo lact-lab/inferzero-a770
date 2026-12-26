@@ -107,6 +107,18 @@
         zlog::eprintf("inferzero: ARC_KV_V4R: the KV cache's V rotated per head and stored in 4 bits (%zu bytes a position "
                       "and kv head instead of %zu)\n", kv_pos_bytes(), 2 * (size_t)hp.head_dim + 8);
     }
+    if (!opt.dry && kv8_fast_env() == 1) {
+      static std::atomic<bool> kv8f_said{false};
+      if (!kv8f_said.exchange(true)) {
+        if (kv8_fast_on())
+          LOG_INF("inferzero: ARC_KV8_FAST=1: QSA decode KV8 f16 ring in 32-key coalesced splits\n");
+        else
+          LOG_INF("inferzero: ARC_KV8_FAST=1 left out (%s)\n",
+                  hp.n_qsa == 0 || hp.qsa_off ? "no sparse QSA attention"
+                  : !kv8_precise_on()         ? "KV8 balanced cache is off"
+                                              : "multiple conversation slots disable the KV8 f16 ring");
+      }
+    }
     // (the attention plan's sized prep, zero/gemm/attn_plan.h AttnPrep::Sized: attn_prep at the model's head size,
     //  -DPREP_HD, with its rotary form, -DROPE_NORM, and -DPREP_RING where layers keep K / V in a ring; Muse
     //  Glimmer's. Its routes keep int8 K / V: the float attention (attn_fa) is for 256-dim heads without a window)

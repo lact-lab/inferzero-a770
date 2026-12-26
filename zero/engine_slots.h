@@ -609,6 +609,11 @@
     }
     // (the decode attention's f16 window off from here: its kernels are built with it at their first use, after this
     //  in runz; attn_prep, built at load, still writes the ring, which nothing reads then)
+    if (kv8_ring() > 0 && !opt.dry && kv8_fast_env() == 1 && hp.n_qsa > 0 && !hp.qsa_off) {
+      static std::atomic<bool> add_said{false};
+      if (!add_said.exchange(true))
+        LOG_INF("inferzero: ARC_KV8_FAST=1 left out from add_slots on (multiple slots disable the KV8 f16 ring)\n");
+    }
     kv8_win_off_ = true;
     std::set<cl_mem> seen;
     auto add = [&](cl_mem& f) {

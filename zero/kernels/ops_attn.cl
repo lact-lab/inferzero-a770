@@ -1607,7 +1607,74 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
   }
   const int nbc = cap / 16;
   const size_t blk0 = (size_t)g * nbc;
-#ifdef KV8_RING
+#if defined(KV8_RING) && defined(KV8_FAST)
+  if (wsplit >= 0 && split >= wsplit) {
+    // (-DKV8_FAST, ARC_KV8_FAST=1, opt-in #317 Part 2: splits [wstart, pos] into 32-key (2-tile) splits, caches q
+    //  in registers once, skips empty tiles / unselected keys uniformly, and loads K / V coalesced across 16 lanes)
+    const int ws = split - wsplit;
+    const int wk0 = (wstart & ~15) + ws * 32, wk1 = min(pos, wk0 + 31);
+    if (wk0 <= wk1) {
+      float qf[HS][DPL];
+#pragma unroll
+      for (int r = 0; r < HS; ++r) {
+        __global const float* qr = q32 + ((size_t)qrow * nh + h0 + r) * HD;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) qf[r][i] = qr[16 * i + lane];
+      }
+      __global const half* kb = kc + (size_t)g * ring * HD;
+      __global const half* vb = vc + (size_t)g * ring * HD;
+      for (int t0 = wk0; t0 <= wk1; t0 += 16) {
+        const int key = t0 + lane;
+        bool selected = key <= pos && key >= wstart;
+#ifdef QSA
+        if (selected) selected = QSA_KEEP(qrow, pos, key);
+#endif
+        if (sub_group_all(!selected)) continue;
+        float s[HS];
+#pragma unroll
+        for (int r = 0; r < HS; ++r) s[r] = 0.0f;
+        for (int j = 0; j < 16; ++j) {
+          if (!sub_group_broadcast((int)selected, j)) continue;
+          __global const half* kr = kb + (size_t)((t0 + j) % ring) * HD;
+#pragma unroll
+          for (int r = 0; r < HS; ++r) {
+            float acc = 0.0f;
+#pragma unroll
+            for (int i = 0; i < DPL; ++i) acc = fma(qf[r][i], (float)kr[16 * i + lane], acc);
+            const float sj = sub_group_reduce_add(acc) * M_LOG2E_F;
+            if (lane == j) s[r] = sj;
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < HS; ++r) {
+          const float sv = selected ? s[r] : -INFINITY;
+          TILE_SM_STEP(mx[r], lp[r], o[r], DPL, pk[r], pb[r], sv, selected)
+        }
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          if (!sub_group_broadcast((int)selected, j)) continue;
+          const int vj = (t0 + j) % ring;
+          __global const half* vr = vb + (size_t)vj * HD;
+#pragma unroll
+          for (int r = 0; r < HS; ++r) {
+            const float pj = sub_group_broadcast(pk[r], j);
+#pragma unroll
+            for (int i = 0; i < DPL; ++i) o[r][i] = fma(pj, (float)vr[16 * i + lane], o[r][i]);
+          }
+        }
+      }
+    }
+#pragma unroll
+    for (int r = 0; r < HS; ++r) {
+      __global float* dst = part + ((size_t)split * nh + h0 + r) * (HD + 2);
+      const float L = sub_group_reduce_add(lp[r]);
+      if (lane == 0) { dst[0] = mx[r]; dst[1] = L; }
+#pragma unroll
+      for (int i = 0; i < DPL; ++i) dst[2 + 16 * i + lane] = o[r][i];
+    }
+    return;
+  }
+#elif defined(KV8_RING)
   if (wsplit >= 0 && split == wsplit) {
     __global const half* kb = kc + (size_t)g * ring * HD;
     __global const half* vb = vc + (size_t)g * ring * HD;
@@ -1674,7 +1741,12 @@ __kernel void attn_decode(__global const char* qi, __global const float* qsc, __
   __global const int* trow = tl + (size_t)qrow * tls;
   const int ntl = trow[0], chunk = (ntl + nsplit - 1) / nsplit, i0 = split * chunk, i1 = min(ntl, i0 + chunk);
 #else
-  const int k0 = max(kstart + split * slen, lo & ~15), k1 = min(pos + 1, kstart + (split + 1) * slen);
+#ifdef KV8_RING
+  const int klim = wsplit >= 0 ? min(pos + 1, wstart) : pos + 1;
+#else
+  const int klim = pos + 1;
+#endif
+  const int k0 = max(kstart + split * slen, lo & ~15), k1 = min(klim, kstart + (split + 1) * slen);
 #endif
   uint qw[HS][KC];
   float qs[HS][SB];

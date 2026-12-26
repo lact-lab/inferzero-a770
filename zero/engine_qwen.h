@@ -500,58 +500,78 @@
     //  the same: bit for bit. Qwen4 35B fast mode, 8K prompt, tg64 18.03 -> 18.24 tok/s)
     const int hs = kv_v4r() ? 1 : attn_hs_for(hpg), nsp = hpg / hs, nsp_s = hpg / attn_hs_for(hpg);
     // (the plan's qsl: the split over the row's seen tiles, qsa_tl_, toward dec_sg sub-groups, at most apart_'s 512
-    //  splits; 0: the earlier key ranges, 32-256 keys a split toward 512 sub-groups. With KV8's f16 ring the last split
-    //  covers [wstart, p] in f16 while the listed splits cover the int8 tiles below wstart: without QLIST, QSA's ~80 %
-    //  sink / tail keys left most 256-key splits empty on Qwen4 balanced)
+    //  splits; 0: the earlier key ranges, 32-256 keys a split toward 512 sub-groups. With KV8's f16 ring splits
+    //  wsplit .. ns - 1 cover [wstart, pos] in f16 (1 split, or 1..4 32-key splits with ARC_KV8_FAST=1) while the
+    //  listed splits cover the int8 tiles below wstart: without QLIST, QSA's ~80 % sink / tail keys left most
+    //  256-key splits empty on Qwen4 balanced)
     const bool qlist = qsa_listed_;
+    const bool kv8f = kv8_fast_on();
     cl_kernel kd = kernel("ops", "-cl-intel-256-GRF-per-thread -DHD=" + std::to_string(hd) +
                                      " -DHPG=" + std::to_string(hpg) + " -DHS=" + std::to_string(hs) + " -DTPW=1" +
-                                     sb_opt(hd) + q + (qlist ? " -DQLIST" : "") + kv8_ring_opt(), "attn_decode");
+                                     sb_opt(hd) + q + (qlist ? " -DQLIST" : "") + kv8_ring_opt() +
+                                     (kv8f ? " -DKV8_FAST" : ""), "attn_decode");
     int nn = nh, cp = ctx, w = 0;
     if (qlist && attn_plan().qsl == 2) qsa_list_check(L, T, pos0);
+    const int cap_ns = apart_splits() / 4;
     struct Split {
-      int S, ns, wsplit, wstart;
-      bool operator==(const Split& o) const {
-        return S == o.S && ns == o.ns && wsplit == o.wsplit && wstart == o.wstart;
+      int S, ns_q, ns_w, wsplit, wstart;
+      bool same_base(const Split& o) const {
+        return S == o.S && ns_q == o.ns_q && wsplit == o.wsplit && wstart == o.wstart;
       }
     };
     auto split_of = [&](int p) {  // (how the row at position p divides its keys)
       int S = 256;
       while (S > 32 && (p / S + 1) * nkv * nsp_s < 512) S /= 2;
-      int ns = p / S + 1, wsplit = -1, wstart = 0;
+      int ns_q = p / S + 1, ns_w = 0, wsplit = -1, wstart = 0;
       if (kv8_ring() > 0) {
         const int W = kv8_win(), SW = 256;
         int old_end = p + 1 > W ? ((p + 1 - W + SW - 1) / SW) * SW : 0;
         const int rv = (kv8_ring_from_ + SW - 1) / SW * SW;
         if (rv > old_end) old_end = rv;
         wstart = old_end;
+        const int w0 = wstart & ~15;
+        ns_w = kv8f ? (p >= w0 ? (p - w0) / 32 + 1 : 1) : 1;
         if (qlist) {
-          const int cap_ns = apart_splits() / 4;
-          int ns_q = 0;
+          ns_q = 0;
           if (wstart > 0) {
             const int lim = std::min(p + 1, wstart);
             const int tiles = std::min((lim + 15) / 16, hp.qsa_topk / std::max(1, L.qr) + 2), gs = nkv * nsp_s;
-            ns_q = std::clamp((qsa_dec_sg() + gs - 1) / gs, 1, std::max(1, std::min(cap_ns - 1, tiles / 2)));
+            ns_q = std::clamp((qsa_dec_sg() + gs - 1) / gs, 1, std::max(1, std::min(cap_ns - ns_w, tiles / 2)));
           }
           wsplit = ns_q;
-          ns = ns_q + 1;
+        } else if (kv8f) {
+          S = SW;
+          ns_q = wstart > 0 ? (wstart + S - 1) / S : 0;
+          while (ns_q + ns_w > cap_ns) {
+            S *= 2;
+            ns_q = (wstart + S - 1) / S;
+          }
+          wsplit = ns_q;
         } else {
           S = SW;
-          ns = old_end / SW + 1;
-          wsplit = ns - 1;
+          ns_q = old_end / SW;
+          wsplit = ns_q;
         }
       } else if (qlist) {
         const int tiles = std::min(p / 16 + 1, hp.qsa_topk / std::max(1, L.qr) + 2), gs = nkv * nsp_s;  // (as attn_fa's)
-        ns = std::clamp((qsa_dec_sg() + gs - 1) / gs, 1, std::max(1, std::min(512, tiles / 2)));  // (2 tiles a split at least)
+        // (2 tiles a split at least)
+        ns_q = std::clamp((qsa_dec_sg() + gs - 1) / gs, 1, std::max(1, std::min(512, tiles / 2)));
       }
-      return Split{S, ns, wsplit, wstart};
+      return Split{S, ns_q, ns_w, wsplit, wstart};
     };
     for (int t = 0, rows = 1; t < T; t += rows) {  // (rows that divide them alike: one launch, engine.h attn_rows_on)
       const int p = pos0 + t;
       Split sp = split_of(p);
-      for (rows = 1; attn_rows_on() && t + rows < T && (rows + 1) * sp.ns <= apart_splits(); ++rows)
-        if (!(split_of(p + rows) == sp)) break;
-      int S = sp.S, ns = sp.ns, wsplit = sp.wsplit, wstart = sp.wstart, kstart = 0, pp = p, row = t;
+      int ns_w = sp.ns_w;
+      for (rows = 1; attn_rows_on() && t + rows < T; ++rows) {
+        const Split nxt = split_of(p + rows);
+        const int nw = std::max(ns_w, nxt.ns_w);
+        if (!nxt.same_base(sp) || (kv8f && sp.ns_q + nw > cap_ns) ||
+            (rows + 1) * (sp.ns_q + nw) > apart_splits())
+          break;
+        ns_w = nw;
+      }
+      int S = sp.S, ns = sp.ns_q + ns_w, wsplit = sp.wsplit, wstart = sp.wstart, kstart = 0, pp = p, row = t;
       set_args(kd, 0, qi_, qsc_, L.kq, L.ksc, L.vq, L.vsc, cp, nn, pp, apart_, row, w, kstart, S, qsa_mask_, qmw);
       if (qlist) {
         int tls = qsa_tls(ctx), nsq_arg = kv8_ring() > 0 ? std::max(1, wsplit) : ns;

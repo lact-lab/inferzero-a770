@@ -81,6 +81,29 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2026-12-26, opt-in `ARC_KV8_FAST=1`: parallel 32-key coalesced KV8 f16 ring splits** (#317 Part 2;
+  `zero/engine_qwen.h`, `zero/engine_setup.h`, `zero/engine_load.h`, `zero/engine_slots.h`, `zero/kernels/ops_attn.cl`;
+  off by default). Splits `[wstart, pos]` in `attn_decode` into 1..4 32-key (2-tile) splits (`-DKV8_FAST`) with
+  register-cached `q`, uniform `sub_group_all` / `sub_group_broadcast` skips, and coalesced 16-lane K/V loads.
+  `qsa_attention` batches 3D MTP rows across 32-key ring boundaries via `max(ns_w)`. lact-lab's A770, Windows 11,
+  driver `32.0.101.9261`, Qwen4 UD-IQ4_XS balanced, warm A B B A, 128 generated tokens:
+
+  | Case | `ARC_KV8_FAST=0` | `ARC_KV8_FAST=1` | |
+  |---|---:|---:|---|
+  | 1G 8K / 16K plain, tok/s | 34.90 / 35.09 | 36.63 / 36.49 | +4.94 / +3.99 % |
+  | 2G 8K / 16K / 32K plain, tok/s | 46.56 / 46.23 / 45.71 | 47.97 / 47.26 / 46.75 | +3.04 / +2.24 / +2.29 % |
+  | 2G 8K / 16K / 32K MTP, tok/s | 59.05 / 57.43 / 64.64 | 58.84 / 49.86 / 61.47 | -0.36 / -13.19 / -4.90 % |
+  | 2G 8K / 16K / 32K MTP, verify ms/p | 28.2 / 27.5 / 29.8 | 27.2 / 28.5 / 28.9 | -3.5 / +3.6 / -3.0 % |
+  | 2G 8K / 16K / 32K MTP, acc % | 51.9 / 50.0 / 59.1 | 50.8 / 35.0 / 53.4 | greedy divergence |
+  | 2G 16K `ARC_BATCH=0` plain / MTP, tok/s | 12.15 / 25.43 | 12.14 / 22.65 | -0.04 / -10.95 % |
+
+  16K `--prof-gen` `attention` (128 tok): 1G 265.80 -> 204.85 ms (-22.9 %, 91.4 -> 118.7 GB/s); 2G stage 0
+  106.42 -> 79.77 ms (-25.0 %, 91.3 -> 121.9 GB/s), stage 1 161.26 -> 126.78 ms (-21.4 %, 90.4 -> 115.1 GB/s).
+  Feature-OFF (unset / `=0` / invalid `=2`), short prompts (`prose480` 0.01016, `decodecl480` 0.01262), Qwen4 fast,
+  Tiel-Coder 35B, and Qwen3.5-9B are bit-identical. Balanced `--kl-decode` vs float precise: 3,584 (256 pos)
+  0.71733 -> 0.66072 (top-1 211/254 = 83.1 -> 216/254 = 85.0 %, median 0.0245 -> 0.0240, <= 0.015: 118 -> 121);
+  16K (128 pos) 1.77341 -> 1.77341 (top-1 93/127 = 73.2 %). 1-slot `--spill-scan`: `attn_decode -DKV8_RING=1024
+  -DKV8_FAST` 0 spills, 0 private bytes.
 - **2026-12-26, QSA decode attention keeps `QLIST` enabled with the KV8 f16 ring** (#317; `zero/engine_qwen.h`,
   `zero/kernels/ops_attn.cl`, no new switch). `56263cc9` left `QLIST` off when `kv8_win() > 0`, so Qwen4's balanced
   mode split `[0, wstart)` into uniform 256-key ranges where most splits were empty. Now the listed int8 tiles below

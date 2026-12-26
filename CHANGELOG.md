@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Opt-in `ARC_KV8_FAST=1`: faster long-context QSA decode in Qwen4 `balanced` mode** (#317 Part 2, off by default).
+  Splits the KV8 f16 ring `[wstart, pos]` into 1..4 parallel 32-key (2-tile) splits (`-DKV8_FAST` in `attn_decode`)
+  with register-cached `q`, uniform tile/key skips, and coalesced 16-lane K/V loads. On an A770 (Windows 11, driver
+  `32.0.101.9261`, Qwen4 UD-IQ4_XS balanced, warm A B B A, 128 tok): 1-GPU plain 8K/16K +4.9/+4.0 % (34.9/35.1 ->
+  36.6/36.5 tok/s), 2-GPU plain 8K/16K/32K +3.0/+2.2/+2.3 % (46.6/46.2/45.7 -> 48.0/47.3/46.8 tok/s), 16K `attention`
+  -22.9 % 1-GPU / -25.0 % (s0) and -21.4 % (s1) 2-GPU. `ARC_KV8_FAST=0` (default), short prompts, Qwen4 fast,
+  Tiel-Coder 35B, and Qwen3.5-9B are bit-identical. Balanced 3,584-tok KL vs float precise: 0.717 -> 0.661 (top-1
+  83.1 -> 85.0 %), 16K unchanged at 1.773 (73.2 %). 2-GPU MTP wall-clock moved -0.4/-13.2/-4.9 % due to greedy
+  acceptance changes (8K/32K per-pass time improved 28.2 -> 27.2 and 29.8 -> 28.9 ms/pass).
 - **Qwen4 default (`balanced`) mode generates faster at long contexts, same short-context logits** (#317). When the
   KV8 f16 ring (`kv8_win() == 128`) was active, QSA decode attention turned off `QLIST` and split `[0, wstart)` into
   uniform 256-key ranges, leaving most splits empty. Now `QLIST` splits the listed int8 tiles below `wstart` while the

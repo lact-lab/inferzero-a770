@@ -373,6 +373,22 @@
   // int8 attention scale blocks per row: Gemma 4 and the precise KV8 cache one per 64 dims, other Qwen caches one a row
   std::string sb_opt(int hd) const { return " -DSB=" + std::to_string(kv8_sb(hd)); }
   std::string kv8_ring_opt() const { return kv8_ring() > 0 ? " -DKV8_RING=" + std::to_string(kv8_ring()) : ""; }
+  // ARC_KV8_FAST=1 (opt-in, KL-checked; 0 / unset: off): QSA's decode attention splits the KV8 f16 ring window
+  // [wstart, pos] into 1..4 parallel 32-key (2-tile) splits (-DKV8_FAST in attn_decode) with register-cached q
+  // and coalesced 16-lane K / V loads, instead of one 128-key gather split
+  static int kv8_fast_env() {
+    static const char* s = getenv("ARC_KV8_FAST");
+    if (!s || !*s) return -1;
+    char* end = nullptr;
+    const long v = strtol(s, &end, 10);
+    if (end == s || *end || (v != 0 && v != 1)) {
+      static std::atomic<bool> bad{false};
+      if (!bad.exchange(true)) LOG_WRN("inferzero: ARC_KV8_FAST=%s not supported (0 or 1): off\n", s);
+      return -1;
+    }
+    return (int)v;
+  }
+  bool kv8_fast_on() const { return kv8_fast_env() == 1 && kv8_ring() > 0 && hp.n_qsa > 0 && !hp.qsa_off; }
   // ARC_KV_V4R=1 (opt-in, KL-checked): the int8 cache's V rotated per head (a fixed sign per dim, then Walsh-Hadamard)
   // and stored in 4 bits, half its bytes (kernels/ops_attn.cl -DV4R): K / V 520 -> 392 bytes a position and kv head.
   // Only where V is the int8 cache of the Qwen attention with one scale a row and 256-dim heads: Qwen3.5 / 3.6 / 3.8

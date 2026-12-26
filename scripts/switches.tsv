@@ -287,6 +287,7 @@ ARC_KL_TIE	logs, profiles and the KL tools	no	test	stays hidden: test / log / pr
 ARC_KLIST	logs, profiles and the KL tools	no	userdoc	stays: a documented diagnostic
 ARC_KV_V4R	attention	yes	userdoc	opt-in (KL-checked: the int8 cache's V rotated per head and stored in 4 bits): the laptop's KL and A B B A at depth, then the owners
 ARC_KV_V4R_WIN	attention	yes	userdoc	opt-in (KL-checked: with ARC_KV_V4R, the last N keys' V as int8 for the decode attention; the laptop's V4R KL back to the int8 cache's, tg flat at 8K / 32K): the owners' runs at depth, then a default with ARC_KV_V4R
+ARC_KV8_FAST	attention	yes	docs	opt-in everywhere (KL-checked; 0 / unset off): QSA decode KV8 f16 ring in 32-key coalesced splits
 ARC_KV8_PRECISE	attention	yes	kind	alias of ARC_FN_PRECISE (=1: 2, =0: 1; a one-line note); retire after a release
 ARC_LAUNCH_STATS	logs, profiles and the KL tools	no	sweep,kind,test	stays hidden: test / log / profile
 ARC_LOG_DIR	logs, profiles and the KL tools	no	userdoc	stays: a user option
