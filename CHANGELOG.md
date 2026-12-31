@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **HC mixers on Arc A-series cards: `hc_down1` faster for 1-8 rows, bit for bit (`ARC_HC_DOWN_XT4`).**
+  `-DHC_XT4` switches `hc_down1` (`HC_KS=8`: Q8_0, Q8S, BF16, F32) to 4-float local-memory reads (`HC_XT4_IDX`) and
+  a 2-barrier one-row RMS with the half-slice cached in registers (#295). A770 `pp_kit hc` (A B B A, 0 spills): Q8S
+  -4.6 % at 1 row, -6.7 % at 2, -19.3 % at 4, -38.9 % at 8; Q8_0 -3.8 to -4.9 %; BF16 -3.3 to -4.1 % (1/4/8 rows).
+  `--prof-gen` `hc_down1`: Flash Next IQ3_S `--mtp` 98.36 -> 87.56 ms (-11.0 %); Qwen4 UD-IQ4_XS 104.52 -> 96.92 ms
+  fast (-7.3 %), 106.37 -> 98.13 ms balanced (-7.7 %). On by default for Alchemist and (not timed) Arc 140T / 130T;
+  off without XMX until timed on a Core Ultra 5 245K. `ARC_HC_DOWN_XT4=0` turns it off.
+
 - **Qwen4 files with IQ3_S experts: more exact prompts.** Since 2026.12.24.01 the prompt's expert product rounded
   IQ3_S weights about four times too coarsely (they used 31 of 127 steps). The rounding error's power falls to a 14th;
   on a B580, Fast, the KL goes from 0.0186 to 0.0165 on prose and from 0.0191 to 0.0159 on code. The speed does not

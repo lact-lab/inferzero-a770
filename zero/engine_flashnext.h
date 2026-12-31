@@ -204,6 +204,12 @@
     }();
     return e >= 0 ? e : gemm_defaults().hc_dec;
   }
+  // ARC_HC_DOWN_XT4=1 / 0, else GpuDefaults::hc_down_xt4: hc_down1 (HC_KS=8) with 4-float SLM reads
+  // and a 2-barrier one-row RMS (-DHC_XT4, bit for bit; #295)
+  static int hc_down_xt4_env() {
+    static const int e = getenv("ARC_HC_DOWN_XT4") ? (atoi(getenv("ARC_HC_DOWN_XT4")) != 0 ? 1 : 0) : -1;
+    return e;
+  }
   // ARC_HC_W8_ONE=1 / 0, else the kind's gemm::GpuDefaults::hc_w8_one (fast mode only, KL-checked; #125, #307): a
   // prompt chunk's int8 down projection (ARC_HC_W8) in one pass with activation scales per 32 values, not two per 256
   bool hc_w8_one() const {
@@ -270,26 +276,43 @@
       const bool one_q = T == 1 && upq && HC == 4 && n <= 384;
       const bool up_opt = (dec & 2) != 0 && !shp.empty() && KP == 256 && LR == 256 &&
                           (up.type == kHcQ4S ? one_q : q_up && (T > 1 || !upq || one_q));
-      if (dec > 0) {
-        static std::once_flag dec_once;
-        std::call_once(dec_once, [&] {
-          if (ks4 || up_opt)
-            zlog::eprintf("inferzero: HC mixers' fast decode forms (ARC_HC_DEC=%d):%s%s\n", dec,
-                          ks4 ? " hc_down1 (-DHC_KS4)" : "", up_opt ? " hc_up1 (-DHC_UP_OPT)" : "");
-          else
-            zlog::eprintf("inferzero: ARC_HC_DEC=%d not taken for this shape/type (E=%d HC=%d LR=%d KP=%d T=%d)\n",
-                          dec, E, HC, LR, KP, T);
-        });
-      }
       const bool tail_on = tail && !ks4;
       const bool wahead_on = wahead && !ks4;
+      const int xt4_e = hc_down_xt4_env();
+      const bool xt4_want = xt4_e >= 0 ? xt4_e == 1 : gemm_defaults().hc_down_xt4;
+      const bool xt4_type = down.type != kHcQ6S && down.type != kHcQ4S;
+      const bool xt4 = xt4_want && !shp.empty() && xt4_type && !tail_on && !wahead_on && !ks4;
+      if (dec > 0 || xt4_want) {
+        static std::once_flag dec_once;
+        std::call_once(dec_once, [&] {
+          if (ks4 || xt4 || up_opt)
+            zlog::eprintf("inferzero: HC mixers' fast decode forms (ARC_HC_DEC=%d%s):%s%s%s\n", dec,
+                          xt4 ? ", ARC_HC_DOWN_XT4=1" : "", ks4 ? " hc_down1 (-DHC_KS4)" : "",
+                          xt4 ? " hc_down1 (-DHC_XT4)" : "", up_opt ? " hc_up1 (-DHC_UP_OPT)" : "");
+          else if (dec > 0)
+            zlog::eprintf("inferzero: ARC_HC_DEC=%d%s not taken for this shape/type (E=%d HC=%d LR=%d KP=%d T=%d)\n",
+                          dec, xt4_want ? " / ARC_HC_DOWN_XT4=1" : "", E, HC, LR, KP, T);
+        });
+      }
+      if (xt4_e == 1 && !xt4) {
+        static std::once_flag xt4_skip;
+        std::call_once(xt4_skip, [&] {
+          zlog::eprintf("inferzero: ARC_HC_DOWN_XT4=1 left out (%s)\n",
+                        ks4 ? "-DHC_KS4 is on"
+                            : wahead_on ? "-DHC_WAHEAD is on"
+                                        : tail_on ? "-DHC_TAIL is on"
+                                                  : shp.empty() ? "requires -DHC_SHAPE"
+                                                                : "requires Q8/Q8S/BF16/F32");
+        });
+      }
       const bool ushp = T == 1 || urt == 2 || up_opt;
       const std::string skpc = !ushp ? " -DHC_SKPC=" + std::to_string((KP + 255) / 256 * 256) : std::string();
       const std::string udefs = rt + hc_weight_defs(up) + (up_opt ? std::string() : upn) + (ushp ? shp : skpc) + cmbd +
                                 (upq ? " -DHC_UPQ" : "") + (up_opt ? " -DHC_UP_OPT" : "");
       const std::string d1 = rt + hc_weight_defs(down) + (rinv_pre ? " -DHC_RINV" : "") + shp + cmbd +
                              (tail_on ? " -DHC_TAIL=" + std::to_string(n - 16) : std::string()) +
-                             (wahead_on ? " -DHC_WAHEAD" : "") + (ks4 ? " -DHC_KS4" : "");
+                             (wahead_on ? " -DHC_WAHEAD" : "") + (ks4 ? " -DHC_KS4" : "") +
+                             (xt4 ? " -DHC_XT4" : "");
       cl_kernel k1 = shp.empty() ? kernel("ops", d1, "hc_down1") : kernel_soft("ops", d1, "hc_down1");
       cl_kernel k2 = shp.empty() || !k1 ? nullptr : kernel_soft("ops", udefs, "hc_up1");
       if (!shp.empty() && (!k1 || !k2)) {  // (the forms without the shape, this mixer again: nothing launched yet)

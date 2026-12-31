@@ -388,6 +388,8 @@ $overrides["QSA_PAR"] = ("the default from 32,768 blocks on the B-series and the
   "2026-12-28 (the same mask bit for bit: qsa_select's radix passes over many work-groups, for 1-8 token passes; " +
   "NemoChonk after 135K on four B50s and a B60, a plain token 46.6 -> 38.0 ms); =0 off, =1 that limit on any kind, " +
   "=N from N blocks; other kinds to measure before default")
+$overrides["HC_DOWN_XT4"] = "the default on Alchemist and (not timed) the 140T / 130T since 2027-01-01 (bit for bit, " +
+  "hc_down1 Q8/Q8S/BF16/F32 with 4-float SLM reads, 2-barrier 1-row RMS, -DHC_XT4, #295), =0 off; off w/o XMX"
 $overrides["QSA_SCAN"] = "the default on every kind since 2026-12-19 (bit for bit: qsa_select's bins counted in " +
   "runs and found by a scan; the laptop's qsa_select -55 % at 29K, generation +1.7 %); =0 off"
 $overrides["HC_UP1_QUANT"] = "the default on Xe-LPG and the B-series since 2026-12-19, on Alchemist since 2026-12-22 " +

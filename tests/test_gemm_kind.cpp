@@ -75,6 +75,7 @@ int main() {
           only([](const D& g) { return g.ink_mix_batch; }, like_a770) &&
           only([](const D& g) { return g.ink_dec_kb == 3; }, like_a770) &&
           only([](const D& g) { return g.hc_dec == 2; }, like_a770) &&
+          only([](const D& g) { return g.hc_down_xt4; }, like_a770) &&
           only([](const D& g) { return g.moe_four_seq; }, like_a770) &&
           only([](const D& g) { return g.hc_upmix_tm == 8; }, like_a770));
   const auto measured_or_xmx = [&](K k) { return k != K::XeLP && k != K::XeHPC; };
@@ -482,6 +483,10 @@ int main() {
   def("Nanbeige4.3's, the 9B's and the 35B's one-token rows on 1,280 threads, Q8_0 as it was", on_ok);
   def("... with the rule off, all as they were", off_ok);
   def("mode 1 leaves the head", gemm::round_rule_rows(1, false, true, 166144, 2, 1280) == 2);
+  def("hc_down1 -DHC_XT4 on Alchemist and the 140T / 130T (not timed), off without XMX and on 16 lanes (#295)",
+      d(K::XeHPG, 4096).hc_down_xt4 && d(K::XeLPGPlus, 1024).hc_down_xt4 && !d(K::XeLPG, 896).hc_down_xt4 &&
+          !d(K::XeLP, 672).hc_down_xt4 && !d(K::Xe2HPG, 1280).hc_down_xt4 && !d(K::Xe2LPG, 512).hc_down_xt4 &&
+          !d(K::Xe3LPG, 960).hc_down_xt4 && !d(K::XeHPC, 4096).hc_down_xt4);
   printf(fails ? "%d FAILED\n" : "ALL OK\n", fails);
   return fails ? 1 : 0;
 }

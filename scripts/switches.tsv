@@ -223,6 +223,7 @@ ARC_HC_DEC	a model's own path: Flash Next	yes	kind	the default on the B-series (
 ARC_HC_DOWN_AHEAD	a model's own path: Flash Next	yes	kind	opt-in everywhere (bit for bit, one token's and a verification pass's hc_down1 with its weights read first; the laptop 13 % slower): the B70 / B60 to measure, then the default where it wins
 ARC_HC_DOWN_GRF	a model's own path: Flash Next	yes	kind	catalog + tuner
 ARC_HC_DOWN_WAVE	a model's own path: Flash Next	yes	kind	the default on the B-series above 1,280 threads since 2026-12-13 (bit for bit, single tokens; a B70 +1.1 %), =0 off; =1 elsewhere to try
+ARC_HC_DOWN_XT4	a model's own path: Flash Next	yes	kind	the default on Alchemist and (not timed) the 140T / 130T since 2027-01-01 (bit for bit, hc_down1 Q8/Q8S/BF16/F32 with 4-float SLM reads, 2-barrier 1-row RMS, -DHC_XT4, #295), =0 off; off w/o XMX
 ARC_HC_DOWN2	a model's own path: Flash Next	yes	kind	the default on Alchemist since 2026-12-23 (#284, 8-lane XMX, bit for bit; =0 off), opt-in elsewhere (=2 16-lane XMX emulated, =3 8-lane XMX emulated, tests; the 140T DP4a was slower, #127)
 ARC_HC_EXACT	a model's own path: Flash Next	yes	kind	opt-in, the Arc 140T / 130T only (2026-12-26): Qwen4's Q4_K mixer rows exact, as on the other kinds, not requantized to Q8_0; their prompt chunks always on the int8 GEMMs
 ARC_HC_F32	a model's own path: Flash Next	yes	docs	registry row

@@ -707,6 +707,10 @@ struct GpuDefaults {
   // bit 2 fast hc_up1 (-DHC_UP_OPT); bit for bit; set in defaults_for)
   int hc_dec = 0;
 
+  // one token's and a verification pass's hc_down1 (HC_KS=8) with 4-float SLM reads and a 2-barrier
+  // one-row RMS (-DHC_XT4, ARC_HC_DOWN_XT4; bit for bit; set in defaults_for)
+  bool hc_down_xt4 = false;
+
   // the one-token gemv of Q4_K / Q5_K with 64 values a lane (-DGEMV_PAIR64, ARC_GEMV_PAIR64):
   // 0 off, 1 on (Q5_K from 4 rows a sub-group), >= 2 minimum rows a sub-group for Q4_K and Q5_K
   int gemv_pair64 = 0;
@@ -1025,6 +1029,11 @@ inline GpuDefaults defaults_for(Kind k, bool dpas, int threads, bool moe) {
   //  norm in one loop: a B60 +1.2 %, a B580 +0.4-0.9 %, a B50 +0.4 % (#302), a B70 +0.2-0.5 % (#122))
   if (x16 && dpas) d.hc_dec = 3, d.hc_cnorm_ilp = true;
   if (x8) d.hc_dec = 2;
+  // (2027-01-01, #295, bit for bit: hc_down1 with 4-float SLM reads and a 2-barrier one-row RMS, -DHC_XT4, 0 spill
+  //  on dg2-g10 driver 9261 and ocloc 2026.2. Alchemist: pp_kit hc q8s -4.6 % at 1 row, -6.7 % at 2, -19.3 % at 4,
+  //  -38.9 % at 8; Flash Next --mtp and Qwen4 in docs/before-after.md. Arc 140T / 130T on by architecture: not timed.
+  //  iGPUs without XMX off until timed on a Core Ultra 5 245K)
+  d.hc_down_xt4 = x8;
   // (the W8 decode with its header first and none for experts without tokens, since 2026-12-25, bit for bit. 4K
   //  prompts: an A770 Qwen4 fast +1.2-2.1 % and Tiel-Coder +3.4 % (#125), a B70 +2.6-4.4 % (#304), a B580 +1.5 %
   //  (#302); level where the one-scale experts leave it nothing to do)

@@ -80,6 +80,20 @@ That property is what every speed change is held to:
 
 ## Changes, newest first
 
+- **2027-01-01, `hc_down1` with 4-float SLM reads and a 2-barrier one-row RMS, on by default on Alchemist and
+  (not timed) Arc 140T / 130T** (`ARC_HC_DOWN_XT4`, `GpuDefaults::hc_down_xt4`, `-DHC_XT4`, #295). For `HC_KS=8`
+  (`Q8_0`/`Q8S`/`BF16`/`F32`, without `-DHC_TAIL`/`-DHC_WAHEAD`/`-DHC_KS4`); off without XMX until timed on a 245K.
+  - 2x Arc A770 16 GB, Windows 11, driver `32.0.101.9261`, 0 spills on dg2-g10/arl-h/mtl/bmg-g21/bmg-g31 (ocloc 2026.2).
+  - `pp_kit hc` A/B/B/A, bit-identical: Q8S `T=1/2/4/8` 13.0->12.3 (-4.6%), 12.7->11.8 (-6.7%), 20.0->16.1 (-19.3%),
+    42.1->25.8 us (-38.9%); Q8_0 12.3->11.7 (-4.9%), 11.4->10.9 (-4.8%), 16.7->15.7 (-6.3%), 26.2->25.4 us (-3.8%);
+    BF16 18.4->17.6 (-4.1%), 16.9->17.0 (0.0%), 22.5->21.8 (-3.3%), 29.0->27.9 us (-3.8%).
+  - `--prof-gen` `hc_down1` (2 stages, n=64): Flash Next IQ3_S `--mtp` 98.36->87.56 ms (-11.0%), Qwen4 fast
+    104.52->96.92 ms (-7.3%), balanced 106.37->98.13 ms (-7.7%).
+  - Qwen4 `--copy-draft` fast A/B/B/A 71.34->72.31 (+1.36%), balanced 62.41->62.71 (+0.48%); plain fast 71.54->72.46
+    (+1.29%), balanced 63.05->63.02 (-0.05%). `ARC_BATCH=0` flat (14.29->14.19 / 14.19->14.15 t/s).
+  - Flash Next `--mtp` wall A/B/B/A +0.3 to +1.3% (expert streaming dominates at 142-231 ms/pass).
+  - `--dump-logits` bit-identical (`=0` vs `=1`); `serverz --slots 2` exact match.
+
 - **2027-01-01, IQ3_S experts with one scale a row: the right largest value** (`ONE_TOPQ` in `decode_w8_one`). The row's
   scale comes from the blocks' scales times the codebook's largest value. IQ3_S took IQ3_XXS's 62, but its codebook ends
   at 15 and its `d` has no factor of 1/4, so the rows used -31..31 of int8.
